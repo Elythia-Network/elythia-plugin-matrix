@@ -1,0 +1,5 @@
+# frontend の依存。本体の frontend のビルド (build-pre) が入れる
+/frontend/node_modules/
+# ローカルの検証で入れる設定など
+/.config/
+/.tmp/

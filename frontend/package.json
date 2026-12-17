@@ -1,0 +1,7 @@
+{
+	"name": "elythia-plugin-matrix-frontend",
+	"private": true,
+	"dependencies": {
+		"matrix-js-sdk": "45.2.0"
+	}
+}
