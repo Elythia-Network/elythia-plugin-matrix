@@ -1,0 +1,12 @@
+url: https://elythia.test/
+port: 3000
+db: {host: postgres, port: 5432, db: misskey, user: misskey, pass: e2epass}
+redis: {host: redis, port: 6379}
+id: aidx
+jobQueueDriver: mkq
+disableEndpointRateLimits: true
+enableIpRateLimit: false
+frontendContentSecurityPolicy: enforce
+plugins:
+  matrix:
+    enabled: true

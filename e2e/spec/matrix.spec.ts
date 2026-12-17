@@ -1,0 +1,165 @@
+/*
+ * SPDX-FileCopyrightText: Elythia-Network
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+// Synapse を相手に、ログインからログアウトまでをブラウザで流す (Elythia-Network/elythia#4478)。
+// Synapse の準備 (ルーム・相手のメッセージ・画像) は API で行い、画面は alice として操作する。
+
+import { expect, test, type Page } from '@playwright/test';
+
+const ELYTHIA = 'https://elythia.test';
+const ELYTHIA_API = 'http://127.0.0.1:18300';
+const SYNAPSE = 'http://127.0.0.1:18008';
+const PW = 'matrix-e2e-pass';
+const ROOM = `room-${Date.now().toString(36)}`;
+
+async function mx(path: string, init: { method?: string; token?: string; body?: unknown; raw?: Buffer; type?: string } = {}) {
+  const headers: Record<string, string> = {};
+  if (init.token) headers.Authorization = `Bearer ${init.token}`;
+  let body: BodyInit | undefined;
+  if (init.raw) { body = init.raw; headers['Content-Type'] = init.type ?? 'application/octet-stream'; } else if (init.body !== undefined) { body = JSON.stringify(init.body); headers['Content-Type'] = 'application/json'; }
+  const res = await fetch(`${SYNAPSE}${path}`, { method: init.method ?? (body ? 'POST' : 'GET'), headers, body });
+  const text = await res.text();
+  return { status: res.status, json: text ? JSON.parse(text) : null };
+}
+async function mxLogin(user: string) {
+  const r = await mx('/_matrix/client/v3/login', { body: { type: 'm.login.password', identifier: { type: 'm.id.user', user }, password: PW } });
+  expect(r.status).toBe(200);
+  return r.json.access_token as string;
+}
+let txn = 0;
+async function send(token: string, room: string, content: unknown) {
+  const r = await mx(`/_matrix/client/v3/rooms/${encodeURIComponent(room)}/send/m.room.message/t${Date.now()}-${txn++}`, { method: 'PUT', token, body: content });
+  expect(r.status).toBe(200);
+}
+
+// 1x1 の PNG
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+
+async function signinElythia(page: Page, username: string, password: string) {
+  await page.setViewportSize({ width: 1600, height: 900 });
+  await page.goto(`${ELYTHIA}/`, { waitUntil: 'domcontentloaded' });
+  await page.locator('[data-testid="signin"]').first().click();
+  await page.locator('[data-testid="signin-username"] input').fill(username);
+  await page.locator('[data-testid="signin-username"] input').press('Enter');
+  await page.locator('[data-testid="signin-password"] input').fill(password);
+  await page.locator('[data-testid="signin-password"] input').press('Enter');
+  await expect(page.locator('[data-testid="open-post-form"]').first()).toBeVisible({ timeout: 20_000 });
+}
+
+// 初回のプロフィールの案内などの dialog を閉じる
+async function dismissDialogs(page: Page) {
+  const later = page.getByText('Later', { exact: true });
+  if (await later.isVisible({ timeout: 3_000 }).catch(() => false)) {
+    await later.click();
+    await page.getByRole('button', { name: 'OK', exact: true }).click();
+    await expect(later).toBeHidden();
+  }
+  await page.keyboard.press('Escape');
+}
+
+test('Matrix plugin against Synapse (password login, rooms, read/write, media, persistence, lock, logout)', async ({ browser }) => {
+  // --- Synapse の準備 (bob が書き、alice が UI で読む)
+  const aliceApi = await mxLogin('alice');
+  const bob = await mxLogin('bob');
+  const room = await mx('/_matrix/client/v3/createRoom', { token: aliceApi, body: { name: ROOM, preset: 'private_chat', invite: ['@bob:matrix.test'] } });
+  expect(room.status).toBe(200);
+  const roomId = room.json.room_id as string;
+  expect((await mx(`/_matrix/client/v3/join/${encodeURIComponent(roomId)}`, { token: bob, body: {} })).status).toBe(200);
+  for (let i = 1; i <= 60; i++) await send(bob, roomId, { msgtype: 'm.text', body: `msg-${i}` });
+  const up = await mx('/_matrix/media/v3/upload?filename=dot.png', { token: bob, raw: PNG, type: 'image/png' });
+  expect(up.status).toBe(200);
+  await send(bob, roomId, { msgtype: 'm.image', body: 'dot.png', url: up.json.content_uri, info: { mimetype: 'image/png', w: 1, h: 1 } });
+  await send(bob, roomId, { msgtype: 'm.text', body: 'last-before-login' });
+
+  // --- Elythia の管理者
+  const adm = await fetch(`${ELYTHIA_API}/api/admin/accounts/create`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'root', password: PW }) });
+  expect([200, 400, 403]).toContain(adm.status);
+
+  const ctx = await browser.newContext();
+  const page = await ctx.newPage();
+  const violations: string[] = [];
+  const consoleErrors: string[] = [];
+  page.on('response', r => { if (r.status() >= 400) consoleErrors.push(`HTTP ${r.status()} ${r.url()}`); });
+  page.on('console', m => { if (m.type() === 'error') consoleErrors.push(m.text()); if (/Content Security Policy/i.test(m.text())) violations.push(m.text()); });
+  await page.addInitScript(() => {
+    document.addEventListener('securitypolicyviolation', e => console.error(`Content Security Policy violation: ${e.violatedDirective} ${e.blockedURI}`));
+  });
+
+  await signinElythia(page, 'root', PW);
+
+  // #4477: 有効なプラグインの宣言で緩んだヘッダー
+  const shell = await page.goto(`${ELYTHIA}/plugin/matrix`, { waitUntil: 'domcontentloaded' });
+  const csp = shell!.headers()['content-security-policy'] ?? '';
+  expect(csp).toMatch(/connect-src[^;]*https:/);
+  expect(csp).toMatch(/script-src[^;]*'wasm-unsafe-eval'/);
+  expect(shell!.headers()['permissions-policy'] ?? '').toContain('microphone=(self)');
+
+  // --- ログイン (ユーザー ID から homeserver を見つける。.well-known が無いのでサーバー名そのもの)
+  await page.waitForTimeout(1500);
+  await dismissDialogs(page);
+  await page.getByPlaceholder('matrix.org').fill('@alice:matrix.test');
+  await page.getByRole('button', { name: '次へ' }).click();
+  await expect(page.getByText('https://matrix.test', { exact: true })).toBeVisible({ timeout: 20_000 });
+  await page.locator('input[autocomplete="username"]').fill('alice');
+  await page.locator('input[autocomplete="current-password"]').fill(PW);
+  await page.getByRole('button', { name: 'ログインする' }).click();
+
+  // --- ルームの一覧とタイムライン
+  await expect(page.getByText('@alice:matrix.test')).toBeVisible({ timeout: 30_000 });
+  await page.getByRole('button', { name: new RegExp(ROOM) }).click();
+  await expect(page.getByText('last-before-login')).toBeVisible({ timeout: 20_000 });
+  // 認証付きのメディアは blob: にして出す
+  await expect(page.locator('img[alt="dot.png"]')).toHaveAttribute('src', /^blob:/, { timeout: 20_000 });
+  // 前を読む
+  for (let i = 0; i < 10 && !(await page.getByText('msg-1', { exact: true }).isVisible()); i++) {
+    const more = page.getByRole('button', { name: '前を読む' });
+    if (!(await more.isEnabled())) break;
+    await more.click();
+    await page.waitForTimeout(800);
+  }
+  await expect(page.getByText('msg-1', { exact: true })).toBeVisible();
+
+  // --- 送信して、bob から見える
+  await page.getByPlaceholder('メッセージ').fill('hello from elythia');
+  await page.getByRole('button', { name: '送信' }).click();
+  await expect.poll(async () => {
+    const r = await mx(`/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/messages?dir=b&limit=5`, { token: bob });
+    return (r.json.chunk as { content?: { body?: string } }[]).some(e => e.content?.body === 'hello from elythia');
+  }, { timeout: 20_000 }).toBe(true);
+
+  // --- 同期で届く
+  await send(bob, roomId, { msgtype: 'm.text', body: 'live-message' });
+  await expect(page.getByText('live-message')).toBeVisible({ timeout: 20_000 });
+
+  // --- 別のタブは排他で止まる
+  const page2 = await ctx.newPage();
+  await page2.goto(`${ELYTHIA}/plugin/matrix`, { waitUntil: 'domcontentloaded' });
+  await expect(page2.getByText('ほかのタブで開いています')).toBeVisible({ timeout: 20_000 });
+  await page2.close();
+
+  // --- 再読み込みしてもログインしたまま
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(1500);
+  await dismissDialogs(page);
+  await expect(page.getByRole('button', { name: new RegExp(ROOM) })).toBeVisible({ timeout: 30_000 });
+
+  // --- ログアウトでトークンが無効になる
+  const token = await page.evaluate(() => JSON.parse(window.localStorage.getItem('elythia-plugin-matrix:session') ?? '{}').accessToken as string);
+  expect(token).toBeTruthy();
+  expect((await mx('/_matrix/client/v3/account/whoami', { token })).status).toBe(200);
+  await page.getByRole('button', { name: 'ログアウト' }).click();
+  await expect(page.getByPlaceholder('matrix.org')).toBeVisible({ timeout: 20_000 });
+  await expect.poll(async () => (await mx('/_matrix/client/v3/account/whoami', { token })).status, { timeout: 10_000 }).toBe(401);
+  expect(await page.evaluate(() => window.localStorage.getItem('elythia-plugin-matrix:session'))).toBeNull();
+
+  expect(violations, 'no CSP violations').toEqual([]);
+  // 想定どおりのものだけを除く: 自己署名の証明書で service worker を読めないこと、
+  // Synapse に OAuth が無いこと (auth_metadata の 404)
+  const unexpected = consoleErrors.filter(e => !/SSL certificate error occurred when fetching the script/.test(e)
+    && !/_matrix\/client\/v1\/auth_metadata/.test(e)
+    && !/Failed to load resource: the server responded with a status of 404/.test(e));
+  expect(unexpected, 'no unexpected errors').toEqual([]);
+  await ctx.close();
+});

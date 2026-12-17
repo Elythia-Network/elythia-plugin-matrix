@@ -67,9 +67,13 @@ jobs:
           go test -race -count=1 -coverprofile=coverage.out ./...
           go tool cover -func=coverage.out | tail -n 1
 
-      - name: Build elythia with this plugin
+      # **組んだバイナリを1度動かす。** プラグインの登録 (Definition の検査) は起動の
+      # 最初に走るので、組めても動かない宣言 (Elythia-Network/elythia#4484) はここで落ちる。
+      - name: Build elythia with this plugin and run it once
         working-directory: elythia
-        run: go build -o /dev/null ./cmd/elythia
+        run: |
+          go build -o "$RUNNER_TEMP/elythia" ./cmd/elythia
+          "$RUNNER_TEMP/elythia" help >/dev/null
 
   lint:
     runs-on: ubuntu-latest
@@ -239,3 +243,46 @@ jobs:
       - name: The SDK is not in the boot chunk
         working-directory: elythia
         run: node plugins/"$PLUGIN_NAME"/.github/scripts/check-chunks.mjs frontend/built/_frontend_vite_/ja-JP
+
+  # Synapse を相手に、組み込んだ Elythia をブラウザで動かす (e2e/run.sh)。
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Elythia-Network/elythia
+          ref: ${{ env.ELYTHIA_REF }}
+          path: elythia
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: elythia/plugins/${{ env.PLUGIN_NAME }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: elythia/frontend/.node-version
+
+      - name: Install Chromium for Playwright
+        working-directory: elythia/plugins/${{ env.PLUGIN_NAME }}/e2e
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+
+      - name: e2e
+        working-directory: elythia/plugins/${{ env.PLUGIN_NAME }}
+        env:
+          E2E_LOGS: ${{ runner.temp }}/e2e-logs
+        run: ./e2e/run.sh
+
+      - name: Upload the logs and the traces
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e
+          path: |
+            ${{ runner.temp }}/e2e-logs
+            elythia/plugins/${{ env.PLUGIN_NAME }}/e2e/test-results
+          retention-days: 7

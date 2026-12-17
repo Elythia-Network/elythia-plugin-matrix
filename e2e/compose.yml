@@ -1,0 +1,61 @@
+# Synapse を相手に、このプラグインを組み込んだ Elythia をブラウザで動かす e2e (Elythia-Network/elythia#4478)。
+#
+# **name を必ず付ける。** 無いとディレクトリ名が project 名になり、同じ名前の
+# project が動いているホストで、そのコンテナに合流してしまう。
+name: matrix-plugin-e2e
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment: {POSTGRES_DB: misskey, POSTGRES_USER: misskey, POSTGRES_PASSWORD: e2epass}
+    healthcheck: {test: "pg_isready -h 127.0.0.1 -U misskey", interval: 3s, timeout: 3s, retries: 20}
+
+  redis:
+    image: redis:7.4-alpine
+    healthcheck: {test: "redis-cli ping", interval: 3s, timeout: 3s, retries: 20}
+
+  # 本体の配布用の image と同じ組み方 (frontend も作る)。build context は Elythia の
+  # リポジトリのルートで、このプラグインが plugins/matrix に置かれていること。
+  app:
+    image: matrix-plugin-e2e-app:latest
+    build:
+      context: ../../..
+      dockerfile: Dockerfile.bundled
+    volumes: ["./default.yml:/app/.config/default.yml:ro"]
+    ports: ["127.0.0.1:18300:3000"]
+    healthcheck: {test: ["CMD", "/app/elythia", "healthcheck", "-config", ".config/default.yml"], interval: 3s, timeout: 5s, retries: 60}
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+
+  migrate:
+    image: matrix-plugin-e2e-app:latest
+    command: ["migrate", "-config", ".config/default.yml", "-direction", "up"]
+    volumes: ["./default.yml:/app/.config/default.yml:ro"]
+    depends_on: {postgres: {condition: service_healthy}}
+
+  # 設定を作り、試験用に rate limit を緩める
+  synapse-init:
+    image: &synapse matrixdotorg/synapse:v1.167.1@sha256:51cd87504ab4e6816d5587f2c75f5a3f7da3af348fa74feaf5003c01906e0d2e
+    entrypoint: ["/bin/sh", "/synapse-init.sh"]
+    environment: {SYNAPSE_SERVER_NAME: matrix.test, SYNAPSE_REPORT_STATS: "no"}
+    volumes: ["synapse:/data", "./synapse-init.sh:/synapse-init.sh:ro"]
+
+  synapse:
+    image: *synapse
+    environment: {SYNAPSE_CONFIG_PATH: /data/homeserver.yaml}
+    volumes: ["synapse:/data"]
+    ports: ["127.0.0.1:18008:8008"]
+    healthcheck: {test: ["CMD", "curl", "-fsS", "http://localhost:8008/health"], interval: 3s, timeout: 3s, retries: 40}
+    depends_on: {synapse-init: {condition: service_completed_successfully}}
+
+  # elythia.test と matrix.test を TLS で受ける。ブラウザは両方の名前をここへ向ける
+  # (playwright.config.ts の --host-resolver-rules)。
+  nginx:
+    image: nginx:1.31-alpine
+    volumes: ["./nginx.conf:/etc/nginx/conf.d/default.conf:ro", "${E2E_CERTS:?}:/certs:ro"]
+    ports: ["127.0.0.1:18443:443"]
+    depends_on: {app: {condition: service_healthy}, synapse: {condition: service_healthy}}
+
+volumes:
+  synapse: {}
