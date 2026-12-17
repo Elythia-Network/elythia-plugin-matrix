@@ -44,7 +44,6 @@ function dbName(session: MatrixSession): string {
  */
 export async function startMatrixClient(session: MatrixSession): Promise<MatrixClient> {
 	const store = new IndexedDBStore({ indexedDB: window.indexedDB, dbName: dbName(session), localStorage: window.localStorage });
-	await store.startup();
 	let current = session;
 	const client = createClient({
 		baseUrl: session.homeserverUrl,
@@ -62,6 +61,9 @@ export async function startMatrixClient(session: MatrixSession): Promise<MatrixC
 		store,
 		timelineSupport: true,
 	});
+	// startup はクライアントに渡した後に呼ぶ。保存した同期の結果を読み込むときに、
+	// クライアントの作る User を使う (先に呼ぶと、2 回目に開いたときに例外になる)
+	await store.startup();
 	await client.startClient({ initialSyncLimit: 20, lazyLoadMembers: true });
 	return client;
 }
