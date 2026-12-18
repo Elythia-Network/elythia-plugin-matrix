@@ -7,6 +7,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 <div :class="$style.root" data-testid="matrix-call">
 	<template v-if="active">
 		<span :class="$style.state"><i class="ti ti-phone-call"></i> 通話中</span>
+		<span v-if="active.encrypted" :class="$style.muted" data-testid="matrix-call-encryption" :data-key-index="ownKeyIndex"><i class="ti ti-lock"></i> 暗号化しています</span>
+		<span v-else :class="$style.muted" data-testid="matrix-call-encryption"><i class="ti ti-lock-open"></i> 暗号化していません</span>
 		<span :class="$style.muted" data-testid="matrix-call-remote-audio" :data-count="remoteAudio">受信している音声: {{ remoteAudio }}</span>
 		<MkButton small danger :disabled="busy" @click="leave">退出する</MkButton>
 	</template>
@@ -44,6 +46,8 @@ const active = shallowRef<ActiveCall | null>(null);
 const busy = ref(false);
 const error = ref('');
 const remoteAudio = ref(0);
+// LiveKit が自分の音声の暗号化に使っている鍵の番号 (参加者の出入りで進む)
+const ownKeyIndex = ref<number | null>(null);
 const audioHost = ref<HTMLElement | null>(null);
 let session: MatrixRTCSession | null = null;
 let unmounted = false;
@@ -77,6 +81,9 @@ async function join(): Promise<void> {
 			onRemoteAudio: n => {
 				remoteAudio.value = n;
 			},
+			onOwnKeyIndex: i => {
+				ownKeyIndex.value = i;
+			},
 			onDisconnected: reason => {
 				void leave();
 				error.value = reason;
@@ -99,6 +106,7 @@ async function leave(): Promise<void> {
 	if (call == null) return;
 	active.value = null;
 	remoteAudio.value = 0;
+	ownKeyIndex.value = null;
 	busy.value = true;
 	try {
 		await call.leave();
