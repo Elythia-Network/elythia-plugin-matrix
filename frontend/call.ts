@@ -13,7 +13,7 @@
 import { BaseKeyProvider, Room as LiveKitRoom, RoomEvent as LiveKitEvent, Track, isE2EESupported } from 'livekit-client';
 import type { RemoteTrack } from 'livekit-client';
 import E2EEWorker from 'livekit-client/e2ee-worker?worker';
-import { MatrixRTCSessionEvent } from 'matrix-js-sdk/lib/matrixrtc/index.js';
+import { MatrixRTCSessionEvent, MembershipManagerEvent, Status } from 'matrix-js-sdk/lib/matrixrtc/index.js';
 import type { CallMembershipIdentityParts } from 'matrix-js-sdk/lib/matrixrtc/EncryptionManager.js';
 import type { MatrixClient, Room } from 'matrix-js-sdk';
 import { isStaleOwnKey, mayPlayRemoteTrack } from './mediaKeys.js';
@@ -34,6 +34,18 @@ export type CallCallbacks = {
 	onDisconnected(reason: string): void;
 	/** Our media key of this index was handed to LiveKit and became our current key (encrypted calls only). */
 	onOwnKeyIndex?(index: number): void;
+	/**
+	 * Whether the others probably no longer see us in the call: the room state
+	 * from sync lost our membership, or renewing it failed for so long that the
+	 * homeserver has probably taken it away.
+	 */
+	onProbablyLeft?(probablyLeft: boolean): void;
+	/**
+	 * Once our membership is announced: whether the homeserver holds a delayed
+	 * leave for it (MSC4140), so that it takes the membership away by itself
+	 * when we stop renewing it, e.g. after the browser crashed.
+	 */
+	onDelayedLeave?(available: boolean): void;
 };
 
 // compatibility モードの参加の印 (state event)
@@ -41,6 +53,18 @@ const CALL_MEMBER_EVENT = 'org.matrix.msc3401.call.member';
 
 // 退出の印を送るのを待つ上限。SDK は既定では送れるまで再試行し続ける
 const LEAVE_TIMEOUT_MS = 5000;
+
+// 退出の予約 (delayed events、MSC4140) の時間。SDK は参加するときに退出を予約し、
+// 延ばし続ける。延ばすのが止まると (落ちた、回線が切れた)、homeserver が退出を送る。
+// **SDK の既定 (8 秒で発火、5 秒ごとに延ばす) より長くする。** 既定では延ばすのに
+// 1 回失敗するだけで、ほかの人から退出したように見える。Element Call が SFU に委任
+// しないときと同じ値で、延ばすのに失敗しても、最後に延ばせてから 18 秒の間は残る
+// (再試行は 3 秒ごと)。その分、落ちてから一覧から
+// 消えるまでが最大 18 秒になる。タブを閉じたときは、pagehide で予約した退出をすぐに
+// 送らせるので、すぐに消える (onPageHide)。
+// SFU への委任 (delegateDelayedLeave) は、予約が1時間以上でないと受け付けられず、
+// 委任が働かないと印がその間残るので使わない
+const DELAYED_LEAVE = { delayedLeaveEventDelayMs: 18_000, delayedLeaveEventRestartMs: 4_000 };
 
 /**
  * Feeds the per-participant media keys of a MatrixRTC session to LiveKit.
@@ -143,8 +167,57 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 		keyProvider?.setMediaKey(key, index, backendIdentity, onSet);
 	};
 
+	// ほかの人から見えていないかは、2つの知らせを合わせて見る。SDK の ProbablyLeft は、
+	// 同期で自分の印が消えたと分かると出ないことがある (参加し直しが、印の延長の再試行を
+	// 打ち切る)。同期で見た参加者の一覧は、同期も止まっていると変わらない
+	let sdkProbablyLeft = false;
+	let announced = false;
+	let missing = false;
+	const reportProbablyLeft = (): void => {
+		if (!leaving) callbacks.onProbablyLeft?.(sdkProbablyLeft || missing);
+	};
+	const onProbablyLeft = (probablyLeft: boolean): void => {
+		sdkProbablyLeft = probablyLeft;
+		reportProbablyLeft();
+	};
+	// 参加を知らせ終えるまでは、一覧に自分の印があっても数えない。落ちた直後に同じ
+	// 端末で入り直すと、前のセッションの印が残っていて、それが消えたときに誤って警告する
+	let connected = false;
+	const onMemberships = (): void => {
+		const present = session.memberships.some(m => m.userId === userId && m.deviceId === deviceId);
+		if (present && connected) announced = true;
+		missing = announced && !present;
+		reportProbablyLeft();
+	};
+	// 予約できたかは、SDK が実際に予約できたか (delay id があるか) で見る。SDK は
+	// /versions と capabilities を見て、使えなければ黙って予約なしで参加する
+	let delayId: string | undefined;
+	const onDelayId = (id: string | undefined): void => {
+		delayId = id;
+	};
+	// **タブを閉じるときは、予約した退出を keepalive の fetch で送らせる。** ページを捨てる
+	// 途中では、SDK の退出 (非同期の処理が続く) が送るところまで走るとは限らない。
+	// keepalive の要求は、ページが閉じても送られる。届かなければ予約どおり 18 秒で消える
+	const onPageHide = (): void => {
+		const token = client.getAccessToken();
+		if (leaving || delayId === undefined || token == null) return;
+		const url = `${client.getHomeserverUrl().replace(/\/$/, '')}/_matrix/client/unstable/org.matrix.msc4140/delayed_events/${encodeURIComponent(delayId)}/send`;
+		void window.fetch(url, { method: 'POST', keepalive: true, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}' }).catch(() => {});
+	};
+	const onStatus = (_old: Status, status: Status): void => {
+		if (status !== Status.Connected) return;
+		connected = true;
+		onMemberships();
+		if (!leaving) callbacks.onDelayedLeave?.(delayId !== undefined);
+	};
+
 	const releaseMedia = async (): Promise<void> => {
 		session.off(MatrixRTCSessionEvent.EncryptionKeyChanged, onKey);
+		session.off(MembershipManagerEvent.ProbablyLeft, onProbablyLeft);
+		session.off(MatrixRTCSessionEvent.MembershipsChanged, onMemberships);
+		window.removeEventListener('pagehide', onPageHide);
+		session.off(MembershipManagerEvent.DelayIdChanged, onDelayId);
+		session.off(MembershipManagerEvent.StatusChanged, onStatus);
 		for (const [track, el] of audio) {
 			track.detach(el);
 			el.remove();
@@ -165,7 +238,7 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 		// 壊れた接続を切るときの失敗は捨てる (画面には理由を出す)
 		void releaseMedia().catch(() => {});
 		void session.leave(LEAVE_TIMEOUT_MS).catch(() => {});
-		callbacks.onDisconnected('通話への参加を知らせられませんでした');
+		callbacks.onDisconnected('homeserverに通話の参加を知らせられなくなったため、通話を終えました');
 	};
 
 	try {
@@ -178,8 +251,13 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 		throw err;
 	}
 	session.on(MatrixRTCSessionEvent.MembershipManagerError, onMembershipError);
+	session.on(MembershipManagerEvent.ProbablyLeft, onProbablyLeft);
+	session.on(MatrixRTCSessionEvent.MembershipsChanged, onMemberships);
+	window.addEventListener('pagehide', onPageHide);
+	session.on(MembershipManagerEvent.DelayIdChanged, onDelayId);
+	session.on(MembershipManagerEvent.StatusChanged, onStatus);
 	if (keyProvider != null) session.on(MatrixRTCSessionEvent.EncryptionKeyChanged, onKey);
-	session.join(own, [transport], { callIntent: 'm.audio', manageMediaKeys: encrypted });
+	session.join(own, [transport], { callIntent: 'm.audio', manageMediaKeys: encrypted, ...DELAYED_LEAVE });
 
 	return {
 		encrypted,
