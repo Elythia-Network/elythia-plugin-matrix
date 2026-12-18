@@ -85,6 +85,7 @@ import { MkButton, MkLoading } from '@/plugin-api.js';
 import { parseEncryptedFile } from './attachment.js';
 import type { EncryptedFile } from './attachment.js';
 import CallPanel from './CallPanel.vue';
+import { callState } from './callState.js';
 import MxcImage from './MxcImage.vue';
 import SecurityPanel from './SecurityPanel.vue';
 import VerificationPanel from './VerificationPanel.vue';
@@ -102,7 +103,8 @@ const emit = defineEmits<{
 const tick = ref(0);
 const prepared = ref(props.client.isInitialSyncComplete());
 const rooms = shallowRef<Room[]>([]);
-const selectedId = ref<string | null>(null);
+// 通話中に Matrix の画面へ戻ったら、通話しているルームを開く (Elythia-Network/elythia#4494)
+const selectedId = ref<string | null>(callState.call != null ? callState.roomId : null);
 const draft = ref('');
 const sending = ref(false);
 const sendError = ref('');

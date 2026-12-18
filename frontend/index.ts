@@ -5,10 +5,11 @@
 
 import { defineAsyncComponent } from 'vue';
 import { definePlugin } from '@/plugin-api.js';
+import CallBanner from './CallBanner.vue';
 
-// **入口には、ページの登録とナビの項目だけを置く。** この入口は、Matrix を使わない
-// 利用者も含めて全員が起動のときに読み込む。SDK と画面は、ページを開いたときに
-// 初めて読み込む (Elythia-Network/elythia#4478)。
+// **入口には、ページの登録とナビの項目と、通話中の帯だけを置く。** この入口は、Matrix を
+// 使わない利用者も含めて全員が起動のときに読み込む。SDK と画面は、ページを開いたときに
+// 初めて読み込む (Elythia-Network/elythia#4478)。帯は SDK を読まない (#4494)。
 export default definePlugin({
 	name: 'matrix',
 	pages: [
@@ -24,6 +25,9 @@ export default definePlugin({
 			component: defineAsyncComponent(() => import('./CallbackPage.vue')),
 		},
 	],
-	// 起動のときにすることは無い。同期は Matrix の画面を開いてから始める
-	setup() {},
+	// 同期は Matrix の画面を開いてから始める。起動のときは、通話中の帯を登録するだけ。
+	// 帯は、通話していなければ何も描かない
+	setup(host) {
+		host.slot('app:banner', { component: CallBanner });
+	},
 });
