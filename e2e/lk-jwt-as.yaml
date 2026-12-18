@@ -1,0 +1,15 @@
+# lk-jwt-service を Synapse の application service として登録する (Elythia-Network/elythia#4488)。
+# 0.11 からは application service としてだけ動き、Synapse が
+# /_matrix/client/v1/rtc/livekit/* をここへ回す (MSC4512)。
+id: lk-jwt-service
+as_token: e2e_as_token
+hs_token: e2e_hs_token
+sender_localpart: _lk_jwt_service
+namespaces:
+  users:
+    - exclusive: false
+      regex: ".*"
+url: http://lk-jwt:8080
+io.element.msc4502.scopes: ["urn:matrix:client:io.element.msc4502:rooms:is_joined"]
+io.element.msc4512.proxy_prefix: rtc/livekit
+io.element.msc4512.proxy_url: http://lk-jwt:8080

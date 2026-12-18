@@ -1,0 +1,19 @@
+# 通話の SFU (Elythia-Network/elythia#4488)。鍵は lk-jwt-service の LIVEKIT_KEY / SECRET と同じ。
+port: 7880
+rtc:
+  tcp_port: 7801
+  port_range_start: 50000
+  port_range_end: 50100
+  # ブラウザはホストから、コンテナの IP へ直接つなぐ (Linux の Docker はホストから届く)
+  use_external_ip: false
+keys:
+  e2e_livekit_key: e2e_livekit_secret_0123456789abcdef
+room:
+  # 部屋は lk-jwt-service がトークンを出すときに作る
+  auto_create: false
+logging:
+  level: info
+webhook:
+  api_key: e2e_livekit_key
+  urls:
+    - http://lk-jwt:8080/sfu_webhook
