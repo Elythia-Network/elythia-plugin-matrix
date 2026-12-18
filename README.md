@@ -12,7 +12,7 @@
 
 ## 必要なもの
 
-- Elythia(プラグインがブラウザの制限の緩和を宣言する仕組み #4477 と、プラグインのfrontendのnpmの依存 #4481 を含む版)
+- Elythia(プラグインがブラウザの制限の緩和を宣言する仕組み #4477 と、プラグインのfrontendのnpmの依存 #4481、その7日の例外 #4486 を含む版)
 - frontendをビルドする環境から、npmのレジストリへ繋がること(このプラグインの依存を入れるため)
 
 ## 導入
@@ -83,6 +83,12 @@ make build
 ```bash
 cd frontend
 pnpm install --lockfile-only --ignore-scripts --ignore-workspace --config.minimum-release-age=10080
+```
+
+7日たっていない版は、Elythiaの`frontend/plugin-deps.yaml`に例外として書かれていれば入る(Elythia-Network/elythia#4486)。その版でlockfileを作るときは、同じ版だけを例外にする。
+
+```bash
+pnpm_config_minimum_release_age_exclude='["<名前>@<版>"]' pnpm install --lockfile-only --ignore-scripts --ignore-workspace --config.minimum-release-age=10080
 ```
 
 ## ライセンス

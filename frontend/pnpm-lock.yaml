@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       matrix-js-sdk:
-        specifier: 45.2.0
-        version: 45.2.0
+        specifier: 45.4.0
+        version: 45.4.0
       qrcode-generator:
         specifier: 2.0.4
         version: 2.0.4
@@ -20,8 +20,8 @@ packages:
   '@babel/runtime@8.1.5':
     resolution: {integrity: sha512-XR0q8unX25uRjgbf0N34x/Tn8KCOkRnipHql9RNQZZ9pAgkmrps/C/sdnKPeNj9jIXQjE/cwQOBXRXB8b/LtRA==}
 
-  '@matrix-org/matrix-sdk-crypto-wasm@18.9.2':
-    resolution: {integrity: sha512-GHeuSeb5Fj6Wg2+NE/WoLJJs9U3nOzttO+2sj7lOaS5gNBpGIksc48N/Q/kK/Z+Lxh7YMhopB7M8b6HyASXnGQ==}
+  '@matrix-org/matrix-sdk-crypto-wasm@19.3.1':
+    resolution: {integrity: sha512-642AbUqe8QNccsorXyrylCKIRKQaN70KTEO8Gtgs787Y4ESu40bYNwld6JwTy/yHXEO/b1ErFbziz7naoJ5d3g==}
     engines: {node: '>= 18'}
 
   '@types/events@3.0.3':
@@ -55,8 +55,8 @@ packages:
   matrix-events-sdk@0.0.1:
     resolution: {integrity: sha512-1QEOsXO+bhyCroIe2/A5OwaxHvBm7EsSQ46DEDn8RBIfQwN5HWBpFvyWWR4QY0KHPPnnJdI99wgRiAl7Ad5qaA==}
 
-  matrix-js-sdk@45.2.0:
-    resolution: {integrity: sha512-R/nYtdNsjMH/4Je3NkBg/3vU7XALMyqp6SNBZ5MzRtVhTkq4f8iYk0FZSZUxk0fXyX+xOkBBUYSKtveMWGyGmg==}
+  matrix-js-sdk@45.4.0:
+    resolution: {integrity: sha512-gwOHtDC8jMfxj/aHxYXwMhEO8mY7gDsOYrQwf+z7872W6/rMwgHgvsNygA+oFqTkhrKe/8aJWJ49hshScht59w==}
     engines: {node: '>=22.0.0'}
 
   matrix-widget-api@1.20.0:
@@ -84,7 +84,7 @@ snapshots:
 
   '@babel/runtime@8.1.5': {}
 
-  '@matrix-org/matrix-sdk-crypto-wasm@18.9.2': {}
+  '@matrix-org/matrix-sdk-crypto-wasm@19.3.1': {}
 
   '@types/events@3.0.3': {}
 
@@ -106,10 +106,10 @@ snapshots:
 
   matrix-events-sdk@0.0.1: {}
 
-  matrix-js-sdk@45.2.0:
+  matrix-js-sdk@45.4.0:
     dependencies:
       '@babel/runtime': 8.1.5
-      '@matrix-org/matrix-sdk-crypto-wasm': 18.9.2
+      '@matrix-org/matrix-sdk-crypto-wasm': 19.3.1
       another-json: 0.2.0
       bs58: 6.0.0
       content-type: 3.1.1

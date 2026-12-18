@@ -2,7 +2,7 @@
 	"name": "elythia-plugin-matrix-frontend",
 	"private": true,
 	"dependencies": {
-		"matrix-js-sdk": "45.2.0",
+		"matrix-js-sdk": "45.4.0",
 		"qrcode-generator": "2.0.4"
 	}
 }
