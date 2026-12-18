@@ -10,6 +10,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 			<span :class="$style.meId">{{ client.getUserId() }}</span>
 			<MkButton small @click="emit('logout')">ログアウト</MkButton>
 		</div>
+		<SecurityPanel :client="client" :refresh="securityTick" @verifyOwnDevice="verifyOwnDevice"/>
+		<div v-if="verifyError !== ''" :class="$style.error">{{ verifyError }}</div>
 		<MkLoading v-if="!prepared"/>
 		<div v-else-if="rooms.length === 0" :class="$style.empty">参加しているルームはありません。</div>
 		<button
@@ -30,48 +32,60 @@ SPDX-License-Identifier: AGPL-3.0-only
 			<button class="_button" :class="$style.back" @click="selectedId = null"><i class="ti ti-arrow-left"></i></button>
 			<span :class="$style.roomName">{{ selected.name }}</span>
 		</div>
-		<div v-if="selected.hasEncryptionStateEvent()" :class="$style.encrypted">
-			このルームは暗号化されています。暗号化したルームの読み書きは、次の段階で対応します。
-		</div>
-		<template v-else>
-			<div ref="scroller" :class="$style.timeline">
-				<div class="_buttons" :class="$style.more">
-					<MkButton small :disabled="loadingMore || !canLoadMore" @click="loadMore">前を読む</MkButton>
-				</div>
-				<div v-for="ev in messages" :key="ev.getId() ?? ev.getTxnId()" :class="$style.message">
-					<div :class="$style.sender">
-						<span>{{ ev.sender?.name ?? ev.getSender() }}</span>
-						<span :class="$style.time">{{ formatTime(ev.getTs()) }}</span>
-					</div>
-					<div v-if="ev.isRedacted()" :class="$style.redacted">(削除されたメッセージ)</div>
-					<MxcImage
-						v-else-if="ev.getContent().msgtype === 'm.image' && typeof ev.getContent().url === 'string'"
-						:client="client"
-						:mxc="ev.getContent().url"
-						:alt="ev.getContent().body"
-						:width="720"
-						:height="720"
-					/>
-					<div v-else :class="$style.body">{{ bodyOf(ev) }}</div>
-				</div>
+		<div ref="scroller" :class="$style.timeline">
+			<div class="_buttons" :class="$style.more">
+				<MkButton small :disabled="loadingMore || !canLoadMore" @click="loadMore">前を読む</MkButton>
 			</div>
-			<form :class="$style.composer" @submit.prevent="send">
-				<textarea v-model="draft" :class="$style.input" rows="2" placeholder="メッセージ" @keydown="onKeydown"></textarea>
-				<MkButton primary type="submit" :disabled="sending || draft.trim() === ''">送信</MkButton>
-			</form>
-			<div v-if="sendError !== ''" :class="$style.error">{{ sendError }}</div>
-		</template>
+			<div v-for="ev in messages" :key="ev.getId() ?? ev.getTxnId()" :class="$style.message">
+				<div :class="$style.sender">
+					<span>{{ ev.sender?.name ?? ev.getSender() }}</span>
+					<span :class="$style.time">{{ formatTime(ev.getTs()) }}</span>
+				</div>
+				<div v-if="ev.isRedacted()" :class="$style.redacted">(削除されたメッセージ)</div>
+				<div v-else-if="ev.isDecryptionFailure()" :class="$style.redacted">(復号できないメッセージ。このブラウザを検証すると読めることがあります)</div>
+				<div v-else-if="ev.getType() === 'm.room.encrypted'" :class="$style.redacted">(復号しています)</div>
+				<MxcImage
+					v-else-if="imageOf(ev) != null"
+					:client="client"
+					:mxc="imageOf(ev)!.mxc"
+					:file="imageOf(ev)!.file"
+					:mimetype="imageOf(ev)!.mimetype"
+					:alt="ev.getContent().body"
+					:width="720"
+					:height="720"
+				/>
+				<div v-else :class="$style.body">{{ bodyOf(ev) }}</div>
+			</div>
+		</div>
+		<form :class="$style.composer" @submit.prevent="send">
+			<textarea v-model="draft" :class="$style.input" rows="2" placeholder="メッセージ" @keydown="onKeydown"></textarea>
+			<MkButton primary type="submit" :disabled="sending || draft.trim() === ''">送信</MkButton>
+		</form>
+		<div v-if="sendError !== ''" :class="$style.error">{{ sendError }}</div>
 	</div>
 	<div v-else :class="[$style.main, $style.placeholder, $style.hiddenOnNarrow]">ルームを選んでください</div>
+	<VerificationPanel
+		v-if="verification != null"
+		:key="verificationKey"
+		:request="verification"
+		@done="securityTick++"
+		@close="verification = null"
+	/>
 </div>
 </template>
 
 <script lang="ts" setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
-import { ClientEvent, EventTimeline, NotificationCountType, RoomEvent, SyncState } from 'matrix-js-sdk';
+import { ClientEvent, EventTimeline, MatrixEventEvent, NotificationCountType, RoomEvent, SyncState } from 'matrix-js-sdk';
 import type { MatrixClient, MatrixEvent, Room } from 'matrix-js-sdk';
+import { CryptoEvent } from 'matrix-js-sdk/lib/crypto-api/index.js';
+import type { VerificationRequest } from 'matrix-js-sdk/lib/crypto-api/index.js';
 import { MkButton, MkLoading } from '@/plugin-api.js';
+import { parseEncryptedFile } from './attachment.js';
+import type { EncryptedFile } from './attachment.js';
 import MxcImage from './MxcImage.vue';
+import SecurityPanel from './SecurityPanel.vue';
+import VerificationPanel from './VerificationPanel.vue';
 
 const props = defineProps<{
 	client: MatrixClient;
@@ -92,6 +106,37 @@ const sending = ref(false);
 const sendError = ref('');
 const loadingMore = ref(false);
 const scroller = ref<HTMLElement | null>(null);
+const securityTick = ref(0);
+const verifyError = ref('');
+const verification = shallowRef<VerificationRequest | null>(null);
+let verificationSeq = 0;
+const verificationKey = ref(0);
+
+function showVerification(req: VerificationRequest): void {
+	verificationKey.value = ++verificationSeq;
+	verification.value = req;
+}
+
+// 他の端末や相手から届いた検証の依頼。進めている検証があるときは、後から来たものを断る
+function onVerificationRequest(req: VerificationRequest): void {
+	const cur = verification.value;
+	if (cur != null && cur.pending) {
+		void req.cancel().catch(() => {});
+		return;
+	}
+	showVerification(req);
+}
+
+async function verifyOwnDevice(): Promise<void> {
+	const c = props.client.getCrypto();
+	if (c == null) return;
+	verifyError.value = '';
+	try {
+		showVerification(await c.requestOwnUserVerification());
+	} catch (err) {
+		verifyError.value = `検証を始められませんでした: ${err instanceof Error ? err.message : String(err)}`;
+	}
+}
 
 function refreshRooms(): void {
 	rooms.value = props.client.getVisibleRooms()
@@ -108,7 +153,9 @@ const messages = computed<MatrixEvent[]>(() => {
 	void tick.value;
 	const room = selected.value;
 	if (room == null) return [];
-	return room.getLiveTimeline().getEvents().filter(ev => ev.getType() === 'm.room.message');
+	// 復号の前と、復号できなかったものは m.room.encrypted のまま。復号できたものは
+	// 中身の型 (m.room.message など) になる
+	return room.getLiveTimeline().getEvents().filter(ev => ev.getType() === 'm.room.message' || ev.getType() === 'm.room.encrypted');
 });
 
 const canLoadMore = computed(() => {
@@ -119,6 +166,26 @@ const canLoadMore = computed(() => {
 function unread(room: Room): number {
 	void tick.value;
 	return room.getUnreadNotificationCount(NotificationCountType.Total);
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+	return typeof v === 'object' && v != null;
+}
+
+/**
+ * The image of an m.image message: the plain mxc URL, or the encrypted file (its
+ * thumbnail when there is one, to fetch less).
+ */
+function imageOf(ev: MatrixEvent): { mxc: string; file: EncryptedFile | null; mimetype: unknown } | null {
+	const c = ev.getContent();
+	if (c.msgtype !== 'm.image') return null;
+	if (typeof c.url === 'string') return { mxc: c.url, file: null, mimetype: undefined };
+	const info = isRecord(c.info) ? c.info : {};
+	const thumb = parseEncryptedFile(info.thumbnail_file);
+	if (thumb != null) return { mxc: thumb.url, file: thumb, mimetype: isRecord(info.thumbnail_info) ? info.thumbnail_info.mimetype : undefined };
+	const file = parseEncryptedFile(c.file);
+	if (file != null) return { mxc: file.url, file, mimetype: info.mimetype };
+	return null;
 }
 
 function bodyOf(ev: MatrixEvent): string {
@@ -152,6 +219,10 @@ function onTimeline(_ev: MatrixEvent, room: Room | undefined, toStartOfTimeline:
 	refreshRooms();
 	tick.value++;
 	if (room?.roomId === selectedId.value && toStartOfTimeline !== true) scrollToBottom();
+}
+
+function onDecrypted(ev: MatrixEvent): void {
+	if (ev.getRoomId() === selectedId.value) tick.value++;
 }
 
 function onRoomChange(): void {
@@ -204,6 +275,8 @@ onMounted(() => {
 	props.client.on(RoomEvent.Timeline, onTimeline);
 	props.client.on(RoomEvent.Name, onRoomChange);
 	props.client.on(RoomEvent.MyMembership, onRoomChange);
+	props.client.on(MatrixEventEvent.Decrypted, onDecrypted);
+	props.client.on(CryptoEvent.VerificationRequestReceived, onVerificationRequest);
 	if (prepared.value) refreshRooms();
 });
 
@@ -212,6 +285,8 @@ onBeforeUnmount(() => {
 	props.client.off(RoomEvent.Timeline, onTimeline);
 	props.client.off(RoomEvent.Name, onRoomChange);
 	props.client.off(RoomEvent.MyMembership, onRoomChange);
+	props.client.off(MatrixEventEvent.Decrypted, onDecrypted);
+	props.client.off(CryptoEvent.VerificationRequestReceived, onVerificationRequest);
 });
 </script>
 
@@ -324,11 +399,6 @@ onBeforeUnmount(() => {
 
 .back {
 	padding: 4px 8px;
-}
-
-.encrypted {
-	padding: 24px 0;
-	opacity: 0.8;
 }
 
 .timeline {

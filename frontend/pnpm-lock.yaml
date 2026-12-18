@@ -11,6 +11,9 @@ importers:
       matrix-js-sdk:
         specifier: 45.2.0
         version: 45.2.0
+      qrcode-generator:
+        specifier: 2.0.4
+        version: 2.0.4
 
 packages:
 
@@ -62,6 +65,9 @@ packages:
   p-retry@9.0.0:
     resolution: {integrity: sha512-HuEats8gYn/UUYa5uyveyQGv75mQmwdFtuMgnZlS12dj/7bdnJSO6keaTjgcZUhvkANTj5EO3lACUmV3xmgj0Q==}
     engines: {node: '>=22'}
+
+  qrcode-generator@2.0.4:
+    resolution: {integrity: sha512-mZSiP6RnbHl4xL2Ap5HfkjLnmxfKcPWpWe/c+5XxCuetEenqmNFf1FH/ftXPCtFG5/TDobjsjz6sSNL0Sr8Z9g==}
 
   re2js@2.10.0:
     resolution: {integrity: sha512-/P6FNnLbHjXJMRF1dPoZoVTyHvFcuVhbDpzml9DPMlbeErYlZ18GueAaG9GhYhAm/9AN7i7Y6crmDrLX0DeJ4Q==}
@@ -123,6 +129,8 @@ snapshots:
   p-retry@9.0.0:
     dependencies:
       is-network-error: 1.3.2
+
+  qrcode-generator@2.0.4: {}
 
   re2js@2.10.0: {}
 

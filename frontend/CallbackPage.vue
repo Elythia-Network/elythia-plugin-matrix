@@ -25,6 +25,7 @@ import { onMounted, ref } from 'vue';
 import { MkButton, MkLoading, PageWithHeader, definePage } from '@/plugin-api.js';
 import { completeOAuthLogin, parseCallback } from './auth.js';
 import { saveSession } from './session.js';
+import { deleteLocalStores } from './stores.js';
 
 definePage(() => ({ title: 'Matrix', icon: 'ti ti-messages' }));
 
@@ -39,7 +40,10 @@ onMounted(async () => {
 	const params = parseCallback(window.location.href);
 	window.history.replaceState(null, '', window.location.pathname);
 	try {
-		saveSession(await completeOAuthLogin(params));
+		const session = await completeOAuthLogin(params);
+		// 前のログインの保存 (別の端末の鍵) が残っていると、暗号を始められない
+		await deleteLocalStores(session.userId);
+		saveSession(session);
 		// 画面を作り直して、ログインした状態から始める
 		window.location.replace('/plugin/matrix');
 	} catch (err) {

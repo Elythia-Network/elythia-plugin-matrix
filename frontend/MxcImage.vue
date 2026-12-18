@@ -12,6 +12,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 <script lang="ts" setup>
 import { onBeforeUnmount, ref, watch } from 'vue';
 import type { MatrixClient } from 'matrix-js-sdk';
+import { decryptAttachment, readCapped, safeImageType } from './attachment.js';
+import type { EncryptedFile } from './attachment.js';
 
 // **認証付きのメディアは、fetch で取って blob の URL にする。** homeserver のメディアは
 // Authorization のヘッダーが要り (MSC3916)、<img> の src に直接書けない。blob: に
@@ -20,10 +22,17 @@ import type { MatrixClient } from 'matrix-js-sdk';
 const props = defineProps<{
 	client: MatrixClient;
 	mxc: string;
+	/** The key of an encrypted attachment. The server cannot make a thumbnail of it. */
+	file?: EncryptedFile | null;
+	/** The type the sender gave. Only used for an encrypted attachment. */
+	mimetype?: unknown;
 	alt?: string;
 	width?: number;
 	height?: number;
 }>();
+
+// メモリへ丸ごと読むので (暗号化したものは復号のため)、大きすぎるものは読まない
+const MAX_BYTES = 32 * 1024 * 1024;
 
 const src = ref<string | null>(null);
 const failed = ref(false);
@@ -40,7 +49,11 @@ async function load(): Promise<void> {
 	failed.value = false;
 	const c = new AbortController();
 	controller = c;
-	const url = props.client.mxcUrlToHttp(props.mxc, props.width, props.height, 'scale', false, true, true);
+	const file = props.file ?? null;
+	// 暗号化したものはサーバーが縮小できないので、元のファイルを取る
+	const url = file != null
+		? props.client.mxcUrlToHttp(props.mxc, undefined, undefined, undefined, false, true, true)
+		: props.client.mxcUrlToHttp(props.mxc, props.width, props.height, 'scale', false, true, true);
 	if (url == null) {
 		failed.value = true;
 		return;
@@ -51,7 +64,11 @@ async function load(): Promise<void> {
 			signal: c.signal,
 		});
 		if (!res.ok) throw new Error(String(res.status));
-		const blob = await res.blob();
+		const data = await readCapped(res, MAX_BYTES);
+		// 暗号化していないものも、型はサーバーの言うままにしない (safeImageType を参照)
+		const blob = file != null
+			? new Blob([await decryptAttachment(data, file)], { type: safeImageType(props.mimetype) })
+			: new Blob([data], { type: safeImageType(res.headers.get('Content-Type')?.split(';')[0].trim()) });
 		if (c.signal.aborted) return;
 		src.value = URL.createObjectURL(blob);
 	} catch {
@@ -59,7 +76,8 @@ async function load(): Promise<void> {
 	}
 }
 
-watch(() => props.mxc, () => void load(), { immediate: true });
+// file はテンプレートで毎回作り直されるので、中身 (ハッシュ) で変化を見る
+watch(() => `${props.mxc} ${props.file?.hashes.sha256 ?? ''}`, () => void load(), { immediate: true });
 
 onBeforeUnmount(() => {
 	controller?.abort();

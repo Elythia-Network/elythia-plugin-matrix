@@ -213,7 +213,7 @@ jobs:
       # SDK を使わない部分の単体テスト。Node の型の除去で動かす
       - name: Unit tests
         working-directory: elythia/plugins/${{ env.PLUGIN_NAME }}
-        run: node --test frontend/session.test.ts
+        run: node --test frontend/*.test.ts
 
       - name: Build
         working-directory: elythia/frontend

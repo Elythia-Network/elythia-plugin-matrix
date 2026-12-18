@@ -33,6 +33,7 @@ import type { MatrixClient } from 'matrix-js-sdk';
 import { MkButton, MkLoading, PageWithHeader, definePage } from '@/plugin-api.js';
 import { acquireTabLock, logoutMatrixClient, startMatrixClient } from './client.js';
 import { clearSession, loadSession, saveSession } from './session.js';
+import { deleteLocalStores } from './stores.js';
 import type { MatrixSession } from './session.js';
 import LoginForm from './LoginForm.vue';
 import ClientView from './ClientView.vue';
@@ -81,9 +82,7 @@ async function start(): Promise<void> {
 		}
 		// トークンが失効した (別の端末でログアウトした、更新に失敗したなど)
 		c.on(HttpApiEvent.SessionLoggedOut, () => {
-			stop();
-			clearSession();
-			phase.value = 'login';
+			forget();
 		});
 		client.value = c;
 		phase.value = 'ready';
@@ -94,7 +93,9 @@ async function start(): Promise<void> {
 	}
 }
 
-function onLoggedIn(session: MatrixSession): void {
+async function onLoggedIn(session: MatrixSession): Promise<void> {
+	// 前のログインの保存 (別の端末の鍵) が残っていると、暗号を始められない
+	await deleteLocalStores(session.userId);
 	saveSession(session);
 	void start();
 }
@@ -110,8 +111,11 @@ async function logout(): Promise<void> {
 }
 
 function forget(): void {
+	const userId = loadSession()?.userId;
 	stop();
 	clearSession();
+	// 使えなくなった端末の同期の結果と鍵も消す
+	if (userId != null) void deleteLocalStores(userId);
 	phase.value = 'login';
 }
 
