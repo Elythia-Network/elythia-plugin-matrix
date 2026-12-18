@@ -6,6 +6,7 @@
 // Synapse を相手に、ログインからログアウトまでをブラウザで流す (Elythia-Network/elythia#4478)。
 // Synapse の準備 (ルーム・相手のメッセージ・画像) は API で行い、画面は alice として操作する。
 
+import { createHmac } from 'node:crypto';
 import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test';
 
 const ELYTHIA = 'https://elythia.test';
@@ -32,6 +33,66 @@ let txn = 0;
 async function send(token: string, room: string, content: unknown) {
   const r = await mx(`/_matrix/client/v3/rooms/${encodeURIComponent(room)}/send/m.room.message/t${Date.now()}-${txn++}`, { method: 'PUT', token, body: content });
   expect(r.status).toBe(200);
+}
+
+// --- 通話の確かめ方 (Elythia-Network/elythia#4489)
+
+// LiveKit の API (twirp)。鍵は livekit.yaml と同じ
+const LIVEKIT_API = 'http://127.0.0.1:18788';
+function lkToken(video: Record<string, unknown>): string {
+  const b64 = (v: unknown) => Buffer.from(JSON.stringify(v)).toString('base64url');
+  const now = Math.floor(Date.now() / 1000);
+  const body = `${b64({ alg: 'HS256', typ: 'JWT' })}.${b64({ iss: 'e2e_livekit_key', nbf: now - 10, exp: now + 600, video })}`;
+  return `${body}.${createHmac('sha256', 'e2e_livekit_secret_0123456789abcdef').update(body).digest('base64url')}`;
+}
+async function lk(method: string, video: Record<string, unknown>, body: unknown) {
+  const res = await fetch(`${LIVEKIT_API}/twirp/livekit.RoomService/${method}`, { method: 'POST', headers: { Authorization: `Bearer ${lkToken(video)}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  expect(res.status, method).toBe(200);
+  return res.json();
+}
+type LkTrack = { type?: string; encryption?: string };
+/** The audio tracks the SFU forwards, with how each is encrypted ('NONE' when not). */
+async function lkAudioTracks(): Promise<string[]> {
+  const out: string[] = [];
+  const { rooms = [] } = await lk('ListRooms', { roomList: true }, {}) as { rooms?: { name: string }[] };
+  for (const { name } of rooms) {
+    const { participants = [] } = await lk('ListParticipants', { roomAdmin: true, room: name }, { room: name }) as { participants?: { tracks?: LkTrack[] }[] };
+    for (const p of participants) for (const t of p.tracks ?? []) if (t.type === 'AUDIO') out.push(t.encryption ?? 'NONE');
+  }
+  return out;
+}
+/**
+ * The loudest level (RMS) of each remote voice being played, over about 2 seconds.
+ * Frames that cannot be decrypted are dropped, so an undecryptable voice reads as 0.
+ */
+async function remoteLevels(page: Page): Promise<number[]> {
+  return page.evaluate(async () => {
+    const ctx = new AudioContext();
+    await ctx.resume();
+    const els = [...document.querySelectorAll<HTMLAudioElement>('[data-testid="matrix-call"] audio')];
+    const levels = await Promise.all(els.map(async el => {
+      const analyser = ctx.createAnalyser();
+      ctx.createMediaStreamSource(el.srcObject as MediaStream).connect(analyser);
+      const buf = new Float32Array(analyser.fftSize);
+      let max = 0;
+      for (let i = 0; i < 20; i++) {
+        await new Promise(r => setTimeout(r, 100));
+        analyser.getFloatTimeDomainData(buf);
+        max = Math.max(max, Math.sqrt(buf.reduce((a, v) => a + v * v, 0) / buf.length));
+      }
+      return max;
+    }));
+    await ctx.close();
+    return levels;
+  });
+}
+// 偽のマイクの音が届いているか。送る側のノイズ除去が一定の音を弱めるので、届いた音の
+// RMS は 0.02 ほど (実測)。復号できないフレームは捨てられ、0 になる
+async function expectHearing(page: Page, voices: number) {
+  await expect.poll(async () => {
+    const levels = await remoteLevels(page);
+    return levels.length === voices && levels.every(l => l > 0.01);
+  }, { timeout: 30_000, intervals: [500] }).toBe(true);
 }
 
 // 1x1 の PNG
@@ -339,6 +400,11 @@ test('call: two browsers join a call through LiveKit and receive each other\'s a
   // 互いの音声のトラックが届く
   await expect(e.page.getByTestId('matrix-call-remote-audio')).toHaveAttribute('data-count', '1', { timeout: 30_000 });
   await expect(f.page.getByTestId('matrix-call-remote-audio')).toHaveAttribute('data-count', '1', { timeout: 30_000 });
+  // 暗号化していないルームでは、メディアも暗号化しない (Element と同じ)。声は届く
+  await expect(e.page.getByTestId('matrix-call-encryption')).toHaveText(/暗号化していません/);
+  await expectHearing(e.page, 1);
+  await expectHearing(f.page, 1);
+  expect(await lkAudioTracks()).toEqual(['NONE', 'NONE']);
   // 参加の印は state event で、サーバーにある
   const members = await mx(`/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/state`, { token: frankApi });
   const callMembers = (members.json as { type: string; content: Record<string, unknown> }[])
@@ -374,6 +440,70 @@ test('call: two browsers join a call through LiveKit and receive each other\'s a
   await expect(g.page.getByText('このhomeserverは通話に対応していません')).toBeVisible({ timeout: 30_000 });
 
   for (const t of [e, f, g]) {
+    expect(t.problems, 'no CSP violations or uncaught errors').toEqual([]);
+    await t.ctx.close();
+  }
+});
+
+// --- 通話の暗号化 (Elythia-Network/elythia#4489)
+
+test('call: media is end-to-end encrypted in an encrypted room, and keeps flowing after the key is rotated', async ({ browser }) => {
+  const ROOM_NAME = `ecall-${Date.now().toString(36)}`;
+  const erinApi = await mxLogin('erin');
+  const frankApi = await mxLogin('frank');
+  const daveApi = await mxLogin('dave');
+  const room = await mx('/_matrix/client/v3/createRoom', { token: erinApi, body: {
+    name: ROOM_NAME, preset: 'private_chat', invite: ['@frank:matrix.test', '@dave:matrix.test'],
+    initial_state: [{ type: 'm.room.encryption', state_key: '', content: { algorithm: 'm.megolm.v1.aes-sha2' } }],
+    power_level_content_override: { events: { 'org.matrix.msc3401.call.member': 0 } },
+  } });
+  expect(room.status).toBe(200);
+  const roomId = room.json.room_id as string;
+  for (const t of [frankApi, daveApi]) expect((await mx(`/_matrix/client/v3/join/${encodeURIComponent(roomId)}`, { token: t, body: {} })).status).toBe(200);
+
+  const e = await openMatrixTab(browser);
+  const f = await openMatrixTab(browser);
+  const d = await openMatrixTab(browser);
+  await loginMatrix(e.page, 'erin');
+  await loginMatrix(f.page, 'frank');
+  await loginMatrix(d.page, 'dave');
+  for (const t of [e, f, d]) await t.page.getByRole('button', { name: new RegExp(ROOM_NAME) }).click({ timeout: 30_000 });
+
+  await e.page.getByRole('button', { name: '通話を始める' }).click({ timeout: 30_000 });
+  await expect(f.page.getByText('通話に1人が参加しています')).toBeVisible({ timeout: 30_000 });
+  await f.page.getByRole('button', { name: '通話に参加する' }).click();
+  for (const t of [e, f]) await expect(t.page.getByTestId('matrix-call-encryption')).toHaveText(/暗号化しています/, { timeout: 30_000 });
+
+  // SFU が中継しているのは暗号化した音声で、それでも互いの声が聞こえる (鍵が届いて復号できている)
+  await expectHearing(e.page, 1);
+  await expectHearing(f.page, 1);
+  expect(await lkAudioTracks()).toEqual(['GCM', 'GCM']);
+
+  // 参加者が退出すると、残った人は鍵を作り直す (SDK は退出では必ず作り直す)。LiveKit は
+  // 古い番号の鍵も持ち続けるので、聞こえるだけでは新しい鍵を使っているか分からない。
+  // 自分の音声を暗号化している鍵の番号が進んだことを先に確かめる
+  const keyIndex = async (t: MatrixTab) => {
+    const v = await t.page.getByTestId('matrix-call-encryption').getAttribute('data-key-index');
+    return v == null ? -1 : Number(v);
+  };
+  for (const t of [e, f]) await expect.poll(() => keyIndex(t), { timeout: 30_000 }).toBeGreaterThanOrEqual(0);
+  await expect(d.page.getByText('通話に2人が参加しています')).toBeVisible({ timeout: 30_000 });
+  await d.page.getByRole('button', { name: '通話に参加する' }).click();
+  await expectHearing(d.page, 2);
+  await expectHearing(e.page, 2);
+  await expectHearing(f.page, 2);
+  const before = [await keyIndex(e), await keyIndex(f)];
+  await d.page.getByRole('button', { name: '退出する' }).click();
+  for (const t of [e, f]) await expect(t.page.getByTestId('matrix-call-remote-audio')).toHaveAttribute('data-count', '1', { timeout: 30_000 });
+  await expect.poll(() => keyIndex(e), { timeout: 30_000 }).toBeGreaterThan(before[0]);
+  await expect.poll(() => keyIndex(f), { timeout: 30_000 }).toBeGreaterThan(before[1]);
+  // 新しい鍵で暗号化した声を、相手が復号できる
+  await expectHearing(e.page, 1);
+  await expectHearing(f.page, 1);
+  expect(await lkAudioTracks()).toEqual(['GCM', 'GCM']);
+
+  for (const t of [e, f]) await t.page.getByRole('button', { name: '退出する' }).click();
+  for (const t of [e, f, d]) {
     expect(t.problems, 'no CSP violations or uncaught errors').toEqual([]);
     await t.ctx.close();
   }

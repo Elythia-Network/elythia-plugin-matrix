@@ -3,7 +3,35 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { defineConfig } from '@playwright/test';
+
+// 偽のマイクが流す音 (Elythia-Network/elythia#4489)。既定の偽の音は短いビープが間を
+// 置いて鳴るだけで、相手に声が届いたか (復号できたか) を音量で測りにくい。
+// 途切れない 440Hz の音を作り、Chromium に繰り返し流させる
+function writeTone(): string {
+	const rate = 48_000;
+	const samples = rate;
+	const buf = Buffer.alloc(44 + samples * 2);
+	buf.write('RIFF', 0);
+	buf.writeUInt32LE(36 + samples * 2, 4);
+	buf.write('WAVEfmt ', 8);
+	buf.writeUInt32LE(16, 16);
+	buf.writeUInt16LE(1, 20);
+	buf.writeUInt16LE(1, 22);
+	buf.writeUInt32LE(rate, 24);
+	buf.writeUInt32LE(rate * 2, 28);
+	buf.writeUInt16LE(2, 32);
+	buf.writeUInt16LE(16, 34);
+	buf.write('data', 36);
+	buf.writeUInt32LE(samples * 2, 40);
+	for (let i = 0; i < samples; i++) buf.writeInt16LE(Math.round(Math.sin(2 * Math.PI * 440 * i / rate) * 0.3 * 32767), 44 + i * 2);
+	const file = join(tmpdir(), 'elythia-plugin-matrix-e2e-tone.wav');
+	writeFileSync(file, buf);
+	return file;
+}
 
 export default defineConfig({
 	testDir: './spec',
@@ -25,6 +53,9 @@ export default defineConfig({
 				// 通話 (Elythia-Network/elythia#4488): 許可のダイアログを出さず、偽のマイクを使う
 				'--use-fake-ui-for-media-stream',
 				'--use-fake-device-for-media-stream',
+				`--use-file-for-fake-audio-capture=${writeTone()}`,
+				// 相手の声の音量を、操作なしで測るため (AudioContext を止めない)
+				'--autoplay-policy=no-user-gesture-required',
 			],
 		},
 	},
