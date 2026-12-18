@@ -131,7 +131,13 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 
 	const keyProvider = encrypted ? new MatrixKeyProvider() : null;
 	// worker は通話ごとに作る。dispose() で止まる
-	const lk = new LiveKitRoom(keyProvider == null ? {} : { encryption: { keyProvider, worker: new E2EEWorker() } });
+	// **ページを離れるときの切断は、こちらで行う** (onPageHide)。LiveKit に任せると、
+	// pagehide より先の beforeunload で切り、その知らせで退出が走って、予約した退出を
+	// 送る前に pagehide の処理が外れる (実測)
+	const lk = new LiveKitRoom({
+		disconnectOnPageLeave: false,
+		...(keyProvider == null ? {} : { encryption: { keyProvider, worker: new E2EEWorker() } }),
+	});
 	const audio = new Map<RemoteTrack, HTMLMediaElement>();
 	let leaving = false;
 	lk.on(LiveKitEvent.TrackSubscribed, (track, publication) => {
@@ -197,12 +203,19 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 	};
 	// **タブを閉じるときは、予約した退出を keepalive の fetch で送らせる。** ページを捨てる
 	// 途中では、SDK の退出 (非同期の処理が続く) が送るところまで走るとは限らない。
-	// keepalive の要求は、ページが閉じても送られる。届かなければ予約どおり 18 秒で消える
+	// keepalive の要求は、ページが閉じても送られる。届かなければ予約どおり 18 秒で消える。
+	// Synapse はこの送り先にも認証を求める (認証なしでは 401。実測)
 	const onPageHide = (): void => {
+		if (leaving) return;
 		const token = client.getAccessToken();
-		if (leaving || delayId === undefined || token == null) return;
+		if (delayId === undefined || token == null) {
+			void lk.disconnect().catch(() => {});
+			return;
+		}
 		const url = `${client.getHomeserverUrl().replace(/\/$/, '')}/_matrix/client/unstable/org.matrix.msc4140/delayed_events/${encodeURIComponent(delayId)}/send`;
 		void window.fetch(url, { method: 'POST', keepalive: true, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}' }).catch(() => {});
+		// 退出を送らせてから、SFU から抜ける (声を止める)
+		void lk.disconnect().catch(() => {});
 	};
 	const onStatus = (_old: Status, status: Status): void => {
 		if (status !== Status.Connected) return;
@@ -241,19 +254,23 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 		callbacks.onDisconnected('homeserverに通話の参加を知らせられなくなったため、通話を終えました');
 	};
 
+	// つなぐ途中でページを離れても、SFU から抜ける
+	window.addEventListener('pagehide', onPageHide);
 	try {
 		// 鍵が届くまでは送らない (LiveKit は鍵の無いフレームを捨てる)
 		if (keyProvider != null) await lk.setE2EEEnabled(true);
 		await lk.connect(transport.url, jwt);
 		await lk.localParticipant.setMicrophoneEnabled(true);
 	} catch (err) {
+		// 自分で切るので、切断の知らせは出さない。出すと、本当の理由 (マイクを拒否された
+		// など) が「接続が切れました」に差し替わる
+		leaving = true;
 		await releaseMedia().catch(() => {});
 		throw err;
 	}
 	session.on(MatrixRTCSessionEvent.MembershipManagerError, onMembershipError);
 	session.on(MembershipManagerEvent.ProbablyLeft, onProbablyLeft);
 	session.on(MatrixRTCSessionEvent.MembershipsChanged, onMemberships);
-	window.addEventListener('pagehide', onPageHide);
 	session.on(MembershipManagerEvent.DelayIdChanged, onDelayId);
 	session.on(MembershipManagerEvent.StatusChanged, onStatus);
 	if (keyProvider != null) session.on(MatrixRTCSessionEvent.EncryptionKeyChanged, onKey);

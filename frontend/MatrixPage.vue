@@ -27,12 +27,11 @@ SPDX-License-Identifier: AGPL-3.0-only
 </template>
 
 <script lang="ts" setup>
-import { onBeforeUnmount, onMounted, ref, shallowRef } from 'vue';
-import { HttpApiEvent } from 'matrix-js-sdk';
+import { onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef } from 'vue';
 import type { MatrixClient } from 'matrix-js-sdk';
 import { MkButton, MkLoading, PageWithHeader, definePage } from '@/plugin-api.js';
-import { acquireTabLock, logoutMatrixClient, startMatrixClient } from './client.js';
-import { clearSession, loadSession, saveSession } from './session.js';
+import { loadSession, saveSession } from './session.js';
+import { closePage, ensureClient, forgetSession, logout as logoutSession, onLoggedOut, openPage, runningClient } from './runtime.js';
 import { deleteLocalStores } from './stores.js';
 import type { MatrixSession } from './session.js';
 import LoginForm from './LoginForm.vue';
@@ -45,18 +44,16 @@ type Phase = 'login' | 'locked' | 'starting' | 'ready' | 'error';
 const phase = ref<Phase>(loadSession() == null ? 'login' : 'starting');
 const errorMessage = ref('');
 const client = shallowRef<MatrixClient | null>(null);
-let release: (() => void) | null = null;
-let unmounted = false;
-
-function stop(): void {
-	client.value?.stopClient();
-	client.value = null;
-	release?.();
-	release = null;
-}
+// この画面を開いているか。本体はページを KeepAlive で取っておくので、離れても unmount
+// されず、deactivate されるだけのことがある
+let active = false;
+// 表示に反映してよい起動か (画面を離れた、始め直した後の結果は捨てる)。起動そのものは
+// runtime が 1 本にまとめるので、ここでは止めない
+let generation = 0;
+let offLoggedOut: (() => void) | null = null;
 
 async function start(): Promise<void> {
-	stop();
+	const gen = ++generation;
 	const session = loadSession();
 	if (session == null) {
 		phase.value = 'login';
@@ -64,30 +61,16 @@ async function start(): Promise<void> {
 	}
 	phase.value = 'starting';
 	try {
-		const r = await acquireTabLock();
-		if (unmounted) {
-			r?.();
-			return;
-		}
-		if (r == null) {
+		const c = await ensureClient(session);
+		if (gen !== generation) return;
+		if (c === 'locked') {
 			phase.value = 'locked';
 			return;
 		}
-		release = r;
-		const c = await startMatrixClient(session);
-		if (unmounted) {
-			c.stopClient();
-			stop();
-			return;
-		}
-		// トークンが失効した (別の端末でログアウトした、更新に失敗したなど)
-		c.on(HttpApiEvent.SessionLoggedOut, () => {
-			forget();
-		});
 		client.value = c;
 		phase.value = 'ready';
 	} catch (err) {
-		stop();
+		if (gen !== generation) return;
 		errorMessage.value = `Matrixに接続できませんでした: ${err instanceof Error ? err.message : String(err)}`;
 		phase.value = 'error';
 	}
@@ -101,34 +84,60 @@ async function onLoggedIn(session: MatrixSession): Promise<void> {
 }
 
 async function logout(): Promise<void> {
-	const c = client.value;
-	if (c == null) return;
+	if (client.value == null) return;
+	generation++;
 	client.value = null;
 	phase.value = 'starting';
-	await logoutMatrixClient(c);
-	stop();
-	phase.value = 'login';
+	// 終わると onLoggedOut で、開いているすべての画面がログインの表示になる
+	await logoutSession();
 }
 
 function forget(): void {
-	const userId = loadSession()?.userId;
-	stop();
-	clearSession();
-	// 使えなくなった端末の同期の結果と鍵も消す
-	if (userId != null) void deleteLocalStores(userId);
+	generation++;
+	forgetSession();
+}
+
+function showLogin(): void {
+	generation++;
+	client.value = null;
 	phase.value = 'login';
 }
 
-onMounted(() => {
-	if (phase.value === 'starting') void start();
-});
+function activate(): void {
+	if (active) return;
+	active = true;
+	openPage();
+	offLoggedOut = onLoggedOut(showLogin);
+	// 通話を続けるために、前に開いたときの client がまだ動いている
+	const running = runningClient();
+	if (running != null) {
+		client.value = running;
+		phase.value = 'ready';
+		return;
+	}
+	if (loadSession() == null) {
+		phase.value = 'login';
+		return;
+	}
+	void start();
+}
 
-// **同期は、この画面を開いている間だけ行う。** 画面を離れたら止め、タブの排他も
-// 手放す (Elythia-Network/elythia#4478)。
-onBeforeUnmount(() => {
-	unmounted = true;
-	stop();
-});
+// **同期は、この画面を開いている間と、通話している間だけ行う。** 画面を離れたら、
+// 通話していなければ止め、タブの排他も手放す (Elythia-Network/elythia#4478、#4494)。
+function deactivate(): void {
+	if (!active) return;
+	active = false;
+	generation++;
+	offLoggedOut?.();
+	offLoggedOut = null;
+	client.value = null;
+	closePage();
+}
+
+onMounted(activate);
+onActivated(activate);
+onDeactivated(deactivate);
+onBeforeUnmount(deactivate);
 </script>
 
 <style lang="scss" module>
