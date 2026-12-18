@@ -6,11 +6,13 @@ SPDX-License-Identifier: AGPL-3.0-only
 <template>
 <div :class="$style.root" data-testid="matrix-call">
 	<template v-if="active">
-		<span :class="$style.state"><i class="ti ti-phone-call"></i> 通話中</span>
+		<span :class="$style.state" data-testid="matrix-call-active" :data-delayed-leave="delayedLeave ?? undefined"><i class="ti ti-phone-call"></i> 通話中</span>
 		<span v-if="active.encrypted" :class="$style.muted" data-testid="matrix-call-encryption" :data-key-index="ownKeyIndex"><i class="ti ti-lock"></i> 暗号化しています</span>
 		<span v-else :class="$style.muted" data-testid="matrix-call-encryption"><i class="ti ti-lock-open"></i> 暗号化していません</span>
 		<span :class="$style.muted" data-testid="matrix-call-remote-audio" :data-count="remoteAudio">受信している音声: {{ remoteAudio }}</span>
 		<MkButton small danger :disabled="busy" @click="leave">退出する</MkButton>
+		<span v-if="probablyLeft" :class="$style.error" data-testid="matrix-call-probably-left">homeserverとつながらないため、ほかの人からは退出したように見えています</span>
+		<span v-if="delayedLeave === false" :class="$style.muted" data-testid="matrix-call-no-delayed-leave">このhomeserverは退出の予約に対応していません。回線が切れたりブラウザが落ちたりすると、通話中のまま残ることがあります</span>
 	</template>
 	<span v-else-if="transport === null" :class="$style.muted">このhomeserverは通話に対応していません</span>
 	<template v-else>
@@ -48,6 +50,9 @@ const error = ref('');
 const remoteAudio = ref(0);
 // LiveKit が自分の音声の暗号化に使っている鍵の番号 (参加者の出入りで進む)
 const ownKeyIndex = ref<number | null>(null);
+const probablyLeft = ref(false);
+// 退出を予約できたか (参加を知らせるまでは null)
+const delayedLeave = ref<boolean | null>(null);
 const audioHost = ref<HTMLElement | null>(null);
 let session: MatrixRTCSession | null = null;
 let unmounted = false;
@@ -84,6 +89,12 @@ async function join(): Promise<void> {
 			onOwnKeyIndex: i => {
 				ownKeyIndex.value = i;
 			},
+			onProbablyLeft: v => {
+				probablyLeft.value = v;
+			},
+			onDelayedLeave: v => {
+				delayedLeave.value = v;
+			},
 			onDisconnected: reason => {
 				void leave();
 				error.value = reason;
@@ -107,6 +118,8 @@ async function leave(): Promise<void> {
 	active.value = null;
 	remoteAudio.value = 0;
 	ownKeyIndex.value = null;
+	probablyLeft.value = false;
+	delayedLeave.value = null;
 	busy.value = true;
 	try {
 		await call.leave();

@@ -393,7 +393,7 @@ test('call: two browsers join a call through LiveKit and receive each other\'s a
 
   // erin が始め、frank には参加者が見えてから入る
   await e.page.getByRole('button', { name: '通話を始める' }).click({ timeout: 30_000 });
-  await expect(e.page.getByText('通話中')).toBeVisible({ timeout: 30_000 });
+  await expect(e.page.getByTestId('matrix-call-active')).toBeVisible({ timeout: 30_000 });
   await expect(f.page.getByText('通話に1人が参加しています')).toBeVisible({ timeout: 30_000 });
   await f.page.getByRole('button', { name: '通話に参加する' }).click();
 
@@ -504,6 +504,103 @@ test('call: media is end-to-end encrypted in an encrypted room, and keeps flowin
 
   for (const t of [e, f]) await t.page.getByRole('button', { name: '退出する' }).click();
   for (const t of [e, f, d]) {
+    expect(t.problems, 'no CSP violations or uncaught errors').toEqual([]);
+    await t.ctx.close();
+  }
+});
+
+// --- タブを閉じた参加者 (Elythia-Network/elythia#4490)
+
+test('call: a participant who closes the tab or loses the homeserver leaves the call by itself', async ({ browser }) => {
+  const ROOM_NAME = `dcall-${Date.now().toString(36)}`;
+  const erinApi = await mxLogin('erin');
+  const frankApi = await mxLogin('frank');
+  const daveApi = await mxLogin('dave');
+  const room = await mx('/_matrix/client/v3/createRoom', { token: erinApi, body: {
+    name: ROOM_NAME, preset: 'private_chat', invite: ['@frank:matrix.test', '@dave:matrix.test'],
+    power_level_content_override: { events: { 'org.matrix.msc3401.call.member': 0 } },
+  } });
+  expect(room.status).toBe(200);
+  const roomId = room.json.room_id as string;
+  for (const t of [frankApi, daveApi]) expect((await mx(`/_matrix/client/v3/join/${encodeURIComponent(roomId)}`, { token: t, body: {} })).status).toBe(200);
+  // 通話に参加している利用者 (参加の印が空でないもの)
+  const inCall = async () => {
+    const r = await mx(`/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/state`, { token: erinApi });
+    return [...new Set((r.json as { type: string; sender: string; content: Record<string, unknown> }[])
+      .filter(ev => ev.type === 'org.matrix.msc3401.call.member' && Object.keys(ev.content).length > 0)
+      .map(ev => ev.sender))].sort();
+  };
+  const join = async (t: MatrixTab, user: string, button: string) => {
+    await loginMatrix(t.page, user);
+    await t.page.getByRole('button', { name: new RegExp(ROOM_NAME) }).click({ timeout: 30_000 });
+    await t.page.getByRole('button', { name: button }).click({ timeout: 30_000 });
+    await expect(t.page.getByTestId('matrix-call-active')).toBeVisible({ timeout: 30_000 });
+  };
+
+  const e = await openMatrixTab(browser);
+  await join(e, 'erin', '通話を始める');
+  // この homeserver は退出の予約に対応している
+  await expect(e.page.getByTestId('matrix-call-active')).toHaveAttribute('data-delayed-leave', 'true', { timeout: 30_000 });
+  await expect(e.page.getByTestId('matrix-call-no-delayed-leave')).toHaveCount(0);
+
+  // frank はタブを閉じる (退出を押さない)。閉じるとき (pagehide) に予約した退出を送らせる
+  // ので、印はすぐに消える。Playwright の ctx.close() はページを捨てるときに pagehide を
+  // 出さないので、別のページへ移って捨てる
+  const f = await openMatrixTab(browser);
+  await join(f, 'frank', '通話に参加する');
+  await expect.poll(inCall, { timeout: 30_000 }).toEqual(['@erin:matrix.test', '@frank:matrix.test']);
+  await f.page.goto('about:blank');
+  await f.ctx.close();
+  // 予約した退出 (閉じてから 14〜18 秒) より十分早く消える
+  await expect.poll(inCall, { timeout: 8_000, intervals: [500] }).toEqual(['@erin:matrix.test']);
+  await expect(e.page.getByTestId('matrix-call-remote-audio')).toHaveAttribute('data-count', '0', { timeout: 30_000 });
+
+  // 退出を送れずに落ちたときは、予約した退出で消える。homeserver への通信を止めてから
+  // 閉じる。最後に延ばしてから 18 秒で消える (止めてから 14〜18 秒)。SDK の既定の 8 秒
+  // ではなく Element Call と同じ 18 秒であることを、10 秒の時点で残っていることで見る
+  const fc = await openMatrixTab(browser);
+  await join(fc, 'frank', '通話に参加する');
+  await expect.poll(inCall, { timeout: 30_000 }).toEqual(['@erin:matrix.test', '@frank:matrix.test']);
+  await fc.page.route('https://matrix.test/**', r => r.abort());
+  const cutAt = Date.now();
+  await fc.page.goto('about:blank');
+  await fc.ctx.close();
+  await e.page.waitForTimeout(Math.max(0, cutAt + 10_000 - Date.now()));
+  expect(await inCall()).toEqual(['@erin:matrix.test', '@frank:matrix.test']);
+  await expect.poll(inCall, { timeout: 30_000, intervals: [1_000] }).toEqual(['@erin:matrix.test']);
+
+  // homeserver に予約を延ばせなくなると、印は消え、本人にもそう出る。すぐにつながり直すと戻る
+  const f2 = await openMatrixTab(browser);
+  await join(f2, 'frank', '通話に参加する');
+  await expect.poll(inCall, { timeout: 30_000 }).toEqual(['@erin:matrix.test', '@frank:matrix.test']);
+  await f2.page.route('**/org.matrix.msc4140/delayed_events/**', r => r.abort());
+  await expect(f2.page.getByTestId('matrix-call-probably-left')).toBeVisible({ timeout: 40_000 });
+  await expect.poll(inCall, { timeout: 30_000, intervals: [1_000] }).toEqual(['@erin:matrix.test']);
+  await f2.page.unroute('**/org.matrix.msc4140/delayed_events/**');
+  await expect(f2.page.getByTestId('matrix-call-probably-left')).toHaveCount(0, { timeout: 60_000 });
+  await expect.poll(inCall, { timeout: 30_000 }).toEqual(['@erin:matrix.test', '@frank:matrix.test']);
+  await f2.page.getByRole('button', { name: '退出する' }).click();
+  // 退出を押すと、すぐに消える
+  await expect.poll(inCall, { timeout: 10_000, intervals: [500] }).toEqual(['@erin:matrix.test']);
+
+  // 遅延イベントを宣言しない homeserver では (SDK は予約せずに参加する)、参加はできて、落ちると残ることを出す
+  const d = await openMatrixTab(browser);
+  await d.page.route('**/_matrix/client/versions', async r => {
+    if (r.request().method() !== 'GET') return r.continue();
+    // matrix.test はブラウザの中でしか引けないので、Synapse から直接取る
+    const body = (await mx('/_matrix/client/versions')).json as { unstable_features?: Record<string, boolean> };
+    delete body.unstable_features?.['org.matrix.msc4140'];
+    await r.fulfill({ json: body, headers: { 'access-control-allow-origin': '*' } });
+  });
+  await join(d, 'dave', '通話に参加する');
+  await expect(d.page.getByTestId('matrix-call-active')).toHaveAttribute('data-delayed-leave', 'false', { timeout: 30_000 });
+  await expect(d.page.getByTestId('matrix-call-no-delayed-leave')).toBeVisible();
+  await expect.poll(inCall, { timeout: 30_000 }).toEqual(['@dave:matrix.test', '@erin:matrix.test']);
+  await d.page.getByRole('button', { name: '退出する' }).click();
+  await expect.poll(inCall, { timeout: 10_000, intervals: [500] }).toEqual(['@erin:matrix.test']);
+
+  await e.page.getByRole('button', { name: '退出する' }).click();
+  for (const t of [e, f2, d]) {
     expect(t.problems, 'no CSP violations or uncaught errors').toEqual([]);
     await t.ctx.close();
   }
