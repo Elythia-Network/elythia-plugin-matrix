@@ -7,7 +7,9 @@
 
 import { IndexedDBStore, createClient } from 'matrix-js-sdk';
 import type { MatrixClient } from 'matrix-js-sdk';
+import { cryptoCallbacks } from './crypto.js';
 import { clearSession, saveSession } from './session.js';
+import { cryptoPrefix, syncDbName } from './stores.js';
 import type { MatrixSession } from './session.js';
 
 const LOCK_NAME = 'elythia-plugin-matrix:client';
@@ -34,16 +36,12 @@ export function acquireTabLock(locks: LockManager | undefined = navigator.locks)
 	});
 }
 
-function dbName(session: MatrixSession): string {
-	return `elythia-plugin-matrix:${session.userId}`;
-}
-
 /**
- * Creates and starts the client for a session. 同期の結果は IndexedDB に置き、
- * 次に開いたときはそこから始める。
+ * Creates and starts the client for a session, with E2EE. 同期の結果と暗号の鍵は
+ * IndexedDB に置き、次に開いたときはそこから始める。
  */
 export async function startMatrixClient(session: MatrixSession): Promise<MatrixClient> {
-	const store = new IndexedDBStore({ indexedDB: window.indexedDB, dbName: dbName(session), localStorage: window.localStorage });
+	const store = new IndexedDBStore({ indexedDB: window.indexedDB, dbName: syncDbName(session.userId), localStorage: window.localStorage });
 	let current = session;
 	const client = createClient({
 		baseUrl: session.homeserverUrl,
@@ -60,17 +58,32 @@ export async function startMatrixClient(session: MatrixSession): Promise<MatrixC
 		},
 		store,
 		timelineSupport: true,
+		cryptoCallbacks: cryptoCallbacks(),
+		// **QR コードは出すだけで、読み取らない。** 読み取りにはカメラが要るが、本体は
+		// プラグインにカメラを許していない。読み取れると宣言すると、相手の端末が
+		// こちらに読ませる QR を出してしまう
+		verificationMethods: ['m.sas.v1', 'm.qr_code.show.v1', 'm.reciprocate.v1'],
 	});
 	// startup はクライアントに渡した後に呼ぶ。保存した同期の結果を読み込むときに、
 	// クライアントの作る User を使う (先に呼ぶと、2 回目に開いたときに例外になる)
 	await store.startup();
-	await client.startClient({ initialSyncLimit: 20, lazyLoadMembers: true });
+	// **暗号は毎回、同期より前に始める。** 鍵を登録した端末が暗号なしで同期すると、
+	// サーバーに届いていた鍵 (to-device) が受け取り済みになって消え、そのメッセージは
+	// 後から読めなくなる (Elythia-Network/elythia#4479)。WASM はここで初めて読む
+	try {
+		await client.initRustCrypto({ cryptoDatabasePrefix: cryptoPrefix(session.userId) });
+		await client.startClient({ initialSyncLimit: 20, lazyLoadMembers: true });
+	} catch (err) {
+		// 開いた暗号の保存を閉じる。閉じないと「やり直す」で同じ保存を二重に開く
+		client.stopClient();
+		throw err;
+	}
 	return client;
 }
 
 /**
  * Logs out: revokes the tokens on the server (best effort), stops the client,
- * and deletes the local session and the stored sync data.
+ * and deletes the local session, the stored sync data and the E2EE keys.
  */
 export async function logoutMatrixClient(client: MatrixClient): Promise<void> {
 	try {
@@ -80,6 +93,8 @@ export async function logoutMatrixClient(client: MatrixClient): Promise<void> {
 	} finally {
 		client.stopClient();
 		clearSession();
-		await client.store.deleteAllData().catch(() => {});
+		const userId = client.getUserId();
+		// 暗号の鍵も消す。ログアウトした端末の鍵は、もう使えない
+		await client.clearStores({ cryptoDatabasePrefix: userId == null ? undefined : cryptoPrefix(userId) }).catch(() => {});
 	}
 }

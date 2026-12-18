@@ -6,7 +6,7 @@
 // Synapse を相手に、ログインからログアウトまでをブラウザで流す (Elythia-Network/elythia#4478)。
 // Synapse の準備 (ルーム・相手のメッセージ・画像) は API で行い、画面は alice として操作する。
 
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test';
 
 const ELYTHIA = 'https://elythia.test';
 const ELYTHIA_API = 'http://127.0.0.1:18300';
@@ -156,10 +156,152 @@ test('Matrix plugin against Synapse (password login, rooms, read/write, media, p
 
   expect(violations, 'no CSP violations').toEqual([]);
   // 想定どおりのものだけを除く: 自己署名の証明書で service worker を読めないこと、
-  // Synapse に OAuth が無いこと (auth_metadata の 404)
+  // Synapse に OAuth が無いこと (auth_metadata の 404)、鍵のバックアップが無いこと
+  // (room_keys/version の 404。暗号を始めると確かめる)
   const unexpected = consoleErrors.filter(e => !/SSL certificate error occurred when fetching the script/.test(e)
     && !/_matrix\/client\/v1\/auth_metadata/.test(e)
+    && !/_matrix\/client\/v3\/room_keys\/version$/.test(e)
     && !/Failed to load resource: the server responded with a status of 404/.test(e));
   expect(unexpected, 'no unexpected errors').toEqual([]);
   await ctx.close();
+});
+
+// --- E2EE (Elythia-Network/elythia#4479)
+
+type MatrixTab = { ctx: BrowserContext; page: Page; problems: string[]; wasm: string[] };
+
+// Elythia にログインして Matrix の画面を開く。ブラウザごとに別の context (別の端末)
+async function openMatrixTab(browser: Browser): Promise<MatrixTab> {
+  const ctx = await browser.newContext();
+  const page = await ctx.newPage();
+  const problems: string[] = [];
+  const wasm: string[] = [];
+  // 自己署名の証明書では service worker を登録できない (想定どおり)
+  page.on('pageerror', e => { if (!/SSL certificate error occurred when fetching the script/.test(e.message)) problems.push(`pageerror: ${e.message}`); });
+  page.on('console', m => { if (/Content Security Policy/i.test(m.text())) problems.push(m.text()); });
+  page.on('response', r => { if (r.url().endsWith('.wasm')) wasm.push(`${r.status()} ${r.headers()['content-type'] ?? ''}`); });
+  await page.addInitScript(() => {
+    document.addEventListener('securitypolicyviolation', e => console.error(`Content Security Policy violation: ${e.violatedDirective} ${e.blockedURI}`));
+  });
+  await signinElythia(page, 'root', PW);
+  await page.goto(`${ELYTHIA}/plugin/matrix`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(1500);
+  await dismissDialogs(page);
+  return { ctx, page, problems, wasm };
+}
+
+async function loginMatrix(page: Page, user: string) {
+  await page.getByPlaceholder('matrix.org').fill(`@${user}:matrix.test`);
+  await page.getByRole('button', { name: '次へ' }).click();
+  await page.locator('input[autocomplete="username"]').fill(user);
+  await page.locator('input[autocomplete="current-password"]').fill(PW);
+  await page.getByRole('button', { name: 'ログインする' }).click();
+  await expect(page.getByText(`@${user}:matrix.test`)).toBeVisible({ timeout: 60_000 });
+}
+
+async function sendInUi(page: Page, body: string) {
+  await page.getByPlaceholder('メッセージ').fill(body);
+  await page.getByRole('button', { name: '送信' }).click();
+  await expect(page.getByPlaceholder('メッセージ')).toHaveValue('', { timeout: 20_000 });
+}
+
+test('E2EE: encrypted DM, verification with another device, recovery key', async ({ browser }) => {
+  const DM = `dm-${Date.now().toString(36)}`;
+  const carolApi = await mxLogin('carol');
+  const daveApi = await mxLogin('dave');
+  const room = await mx('/_matrix/client/v3/createRoom', { token: carolApi, body: {
+    name: DM, preset: 'trusted_private_chat', is_direct: true, invite: ['@dave:matrix.test'],
+    initial_state: [{ type: 'm.room.encryption', state_key: '', content: { algorithm: 'm.megolm.v1.aes-sha2' } }],
+  } });
+  expect(room.status).toBe(200);
+  const roomId = room.json.room_id as string;
+  expect((await mx(`/_matrix/client/v3/join/${encodeURIComponent(roomId)}`, { token: daveApi, body: {} })).status).toBe(200);
+  const adm = await fetch(`${ELYTHIA_API}/api/admin/accounts/create`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'root', password: PW }) });
+  expect([200, 400, 403]).toContain(adm.status);
+
+  // --- carol の 1 台目: 暗号化の準備をして、回復鍵を受け取る
+  const c1 = await openMatrixTab(browser);
+  await loginMatrix(c1.page, 'carol');
+  await c1.page.getByRole('button', { name: '暗号化の準備をする' }).click();
+  const recoveryKey = (await c1.page.getByTestId('matrix-recovery-key').textContent({ timeout: 60_000 }))?.trim() ?? '';
+  expect(recoveryKey).toMatch(/^[1-9A-HJ-NP-Za-km-z ]{40,}$/);
+  await c1.page.getByRole('button', { name: '保存しました' }).click();
+  await expect(c1.page.getByText('このブラウザは検証済みです')).toBeVisible({ timeout: 30_000 });
+  // WASM は application/wasm で届く (instantiateStreaming の条件)
+  expect(c1.wasm).toEqual([expect.stringMatching(/^200 application\/wasm/)]);
+
+  // --- dave: 暗号化したルームで、carol と読み書きする
+  const d1 = await openMatrixTab(browser);
+  await loginMatrix(d1.page, 'dave');
+  await c1.page.getByRole('button', { name: new RegExp(DM) }).click();
+  await d1.page.getByRole('button', { name: new RegExp(DM) }).click({ timeout: 30_000 });
+  await sendInUi(c1.page, 'secret-from-carol');
+  await expect(d1.page.getByText('secret-from-carol')).toBeVisible({ timeout: 30_000 });
+  await sendInUi(d1.page, 'secret-from-dave');
+  await expect(c1.page.getByText('secret-from-dave')).toBeVisible({ timeout: 30_000 });
+  // サーバーには平文が無い
+  const onServer = await mx(`/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/messages?dir=b&limit=20`, { token: daveApi });
+  const chunk = onServer.json.chunk as { type: string; content?: { body?: string } }[];
+  expect(chunk.filter(e => e.type === 'm.room.encrypted').length).toBeGreaterThanOrEqual(2);
+  expect(chunk.some(e => e.content?.body?.startsWith('secret-from-'))).toBe(false);
+
+  // 1 台目が 2 つのメッセージの鍵をバックアップへ上げるのを待つ。上げるのは少し遅れて
+  // からなので、待たないと、後の端末が先にバックアップを見て鍵が無いことがある
+  await expect.poll(async () => {
+    const v = await mx('/_matrix/client/v3/room_keys/version', { token: carolApi });
+    if (v.status !== 200) return 0;
+    const keys = await mx(`/_matrix/client/v3/room_keys/keys?version=${encodeURIComponent(v.json.version as string)}`, { token: carolApi });
+    return Object.keys(keys.json?.rooms?.[roomId]?.sessions ?? {}).length;
+  }, { timeout: 60_000 }).toBeGreaterThanOrEqual(2);
+
+  // --- carol の 2 台目: 1 台目と絵文字で検証し、過去のメッセージを読む
+  const c2 = await openMatrixTab(browser);
+  await loginMatrix(c2.page, 'carol');
+  await expect(c2.page.getByText('このブラウザは、まだ検証されていません')).toBeVisible({ timeout: 30_000 });
+  await c2.page.getByRole('button', { name: '別の端末で検証する' }).click();
+  const dlg1 = c1.page.getByTestId('matrix-verification');
+  const dlg2 = c2.page.getByTestId('matrix-verification');
+  await dlg1.getByRole('button', { name: '受け入れる' }).click({ timeout: 30_000 });
+  await dlg2.getByRole('button', { name: '絵文字で検証する' }).click({ timeout: 30_000 });
+  const sas1 = c1.page.getByTestId('matrix-sas');
+  const sas2 = c2.page.getByTestId('matrix-sas');
+  await expect(sas1).toBeVisible({ timeout: 30_000 });
+  await expect(sas2).toBeVisible({ timeout: 30_000 });
+  const shown = (await sas1.innerText()).trim();
+  expect(shown.length).toBeGreaterThan(0);
+  expect((await sas2.innerText()).trim()).toBe(shown);
+  await dlg1.getByRole('button', { name: '一致する' }).click();
+  await dlg2.getByRole('button', { name: '一致する' }).click();
+  await expect(dlg1.getByText('検証しました。')).toBeVisible({ timeout: 30_000 });
+  await expect(dlg2.getByText('検証しました。')).toBeVisible({ timeout: 30_000 });
+  await dlg1.getByRole('button', { name: '閉じる' }).click();
+  await dlg2.getByRole('button', { name: '閉じる' }).click();
+  await expect(c2.page.getByText('このブラウザは検証済みです')).toBeVisible({ timeout: 30_000 });
+  await c2.page.getByRole('button', { name: new RegExp(DM) }).click();
+  await expect(c2.page.getByText('secret-from-carol')).toBeVisible({ timeout: 60_000 });
+  await expect(c2.page.getByText('secret-from-dave')).toBeVisible({ timeout: 60_000 });
+
+  // --- carol の 3 台目: 回復鍵で検証し、バックアップから過去のメッセージを読む
+  const c3 = await openMatrixTab(browser);
+  await loginMatrix(c3.page, 'carol');
+  await c3.page.getByPlaceholder('回復鍵').fill('EsTc 0000 0000 0000');
+  await c3.page.getByRole('button', { name: '回復鍵で検証する' }).click();
+  await expect(c3.page.getByText('回復鍵が違います')).toBeVisible({ timeout: 30_000 });
+  await c3.page.getByPlaceholder('回復鍵').fill(recoveryKey);
+  await c3.page.getByRole('button', { name: '回復鍵で検証する' }).click();
+  await expect(c3.page.getByText('このブラウザは検証済みです')).toBeVisible({ timeout: 60_000 });
+  await expect(c3.page.getByText(/過去のメッセージの鍵を[1-9]\d*件取り出しました/)).toBeVisible({ timeout: 60_000 });
+  await c3.page.getByRole('button', { name: new RegExp(DM) }).click();
+  await expect(c3.page.getByText('secret-from-carol')).toBeVisible({ timeout: 30_000 });
+  await expect(c3.page.getByText('secret-from-dave')).toBeVisible({ timeout: 30_000 });
+
+  // --- ログアウトで暗号の保存も消える
+  await c3.page.getByRole('button', { name: 'ログアウト' }).click();
+  await expect(c3.page.getByPlaceholder('matrix.org')).toBeVisible({ timeout: 20_000 });
+  await expect.poll(async () => (await c3.page.evaluate(() => indexedDB.databases())).map(d => d.name ?? '').filter(n => n.includes('carol')), { timeout: 10_000 }).toEqual([]);
+
+  for (const t of [c1, d1, c2, c3]) {
+    expect(t.problems, 'no CSP violations or uncaught errors').toEqual([]);
+    await t.ctx.close();
+  }
 });

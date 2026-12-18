@@ -41,7 +41,7 @@ echo "==> build"
 compose build app
 echo "==> start"
 compose up -d --wait --wait-timeout 300 nginx
-for u in alice bob; do
+for u in alice bob carol dave; do
   compose exec -T synapse register_new_matrix_user -c /data/homeserver.yaml \
     -u "$u" -p matrix-e2e-pass --no-admin http://localhost:8008
 done
