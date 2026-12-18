@@ -32,6 +32,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 			<button class="_button" :class="$style.back" @click="selectedId = null"><i class="ti ti-arrow-left"></i></button>
 			<span :class="$style.roomName">{{ selected.name }}</span>
 		</div>
+		<CallPanel :key="selected.roomId" :client="client" :room="selected"/>
 		<div ref="scroller" :class="$style.timeline">
 			<div class="_buttons" :class="$style.more">
 				<MkButton small :disabled="loadingMore || !canLoadMore" @click="loadMore">前を読む</MkButton>
@@ -83,6 +84,7 @@ import type { VerificationRequest } from 'matrix-js-sdk/lib/crypto-api/index.js'
 import { MkButton, MkLoading } from '@/plugin-api.js';
 import { parseEncryptedFile } from './attachment.js';
 import type { EncryptedFile } from './attachment.js';
+import CallPanel from './CallPanel.vue';
 import MxcImage from './MxcImage.vue';
 import SecurityPanel from './SecurityPanel.vue';
 import VerificationPanel from './VerificationPanel.vue';

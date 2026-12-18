@@ -13,4 +13,14 @@ rc_login:
   account: {per_second: 100, burst_count: 1000}
   failed_attempts: {per_second: 100, burst_count: 1000}
 rc_registration: {per_second: 100, burst_count: 1000}
+rc_delayed_event_mgmt: {per_second: 100, burst_count: 1000}
+# 通話 (Elythia-Network/elythia#4488): LiveKit の transport を広告し、トークンの要求を
+# lk-jwt-service へ回す。delayed events (MSC4140) は通話の退出の予約に使う
+app_service_config_files: [/lk-jwt-as.yaml]
+experimental_features: {msc4502_enabled: true, msc4512_enabled: true}
+matrix_rtc:
+  transports:
+    - {type: m.livekit, url: "wss://livekit.test"}
+  advertise_msc4195_stable: true
+max_event_delay_duration: 24h
 YAML

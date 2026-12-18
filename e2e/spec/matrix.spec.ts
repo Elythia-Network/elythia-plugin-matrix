@@ -305,3 +305,76 @@ test('E2EE: encrypted DM, verification with another device, recovery key', async
     await t.ctx.close();
   }
 });
+
+// --- 通話 (Elythia-Network/elythia#4488)
+
+test('call: two browsers join a call through LiveKit and receive each other\'s audio track', async ({ browser }) => {
+  const ROOM_NAME = `call-${Date.now().toString(36)}`;
+  const erinApi = await mxLogin('erin');
+  const frankApi = await mxLogin('frank');
+  const room = await mx('/_matrix/client/v3/createRoom', { token: erinApi, body: {
+    name: ROOM_NAME, preset: 'private_chat', invite: ['@frank:matrix.test'],
+    // 参加の印 (state event) を、作成者以外も書けるようにする (Element Call と同じ)
+    power_level_content_override: { events: { 'org.matrix.msc3401.call.member': 0 } },
+  } });
+  expect(room.status).toBe(200);
+  const roomId = room.json.room_id as string;
+  expect((await mx(`/_matrix/client/v3/join/${encodeURIComponent(roomId)}`, { token: frankApi, body: {} })).status).toBe(200);
+  const adm = await fetch(`${ELYTHIA_API}/api/admin/accounts/create`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'root', password: PW }) });
+  expect([200, 400, 403]).toContain(adm.status);
+
+  const e = await openMatrixTab(browser);
+  const f = await openMatrixTab(browser);
+  await loginMatrix(e.page, 'erin');
+  await loginMatrix(f.page, 'frank');
+  await e.page.getByRole('button', { name: new RegExp(ROOM_NAME) }).click({ timeout: 30_000 });
+  await f.page.getByRole('button', { name: new RegExp(ROOM_NAME) }).click({ timeout: 30_000 });
+
+  // erin が始め、frank には参加者が見えてから入る
+  await e.page.getByRole('button', { name: '通話を始める' }).click({ timeout: 30_000 });
+  await expect(e.page.getByText('通話中')).toBeVisible({ timeout: 30_000 });
+  await expect(f.page.getByText('通話に1人が参加しています')).toBeVisible({ timeout: 30_000 });
+  await f.page.getByRole('button', { name: '通話に参加する' }).click();
+
+  // 互いの音声のトラックが届く
+  await expect(e.page.getByTestId('matrix-call-remote-audio')).toHaveAttribute('data-count', '1', { timeout: 30_000 });
+  await expect(f.page.getByTestId('matrix-call-remote-audio')).toHaveAttribute('data-count', '1', { timeout: 30_000 });
+  // 参加の印は state event で、サーバーにある
+  const members = await mx(`/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/state`, { token: frankApi });
+  const callMembers = (members.json as { type: string; content: Record<string, unknown> }[])
+    .filter(ev => ev.type === 'org.matrix.msc3401.call.member' && Object.keys(ev.content).length > 0);
+  expect(callMembers.length).toBe(2);
+
+  // frank が抜けると、erin に届く音声が無くなる
+  await f.page.getByRole('button', { name: '退出する' }).click();
+  await expect(f.page.getByRole('button', { name: '通話に参加する' })).toBeVisible({ timeout: 30_000 });
+  await expect(e.page.getByTestId('matrix-call-remote-audio')).toHaveAttribute('data-count', '0', { timeout: 30_000 });
+  // erin はルームの画面を離れて抜ける。frank から見て、通話に誰もいなくなる
+  await e.page.locator('button:has(.ti-arrow-left)').first().click();
+  await expect(f.page.getByRole('button', { name: '通話を始める' })).toBeVisible({ timeout: 30_000 });
+  const after = await mx(`/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/state`, { token: frankApi });
+  expect((after.json as { type: string; content: Record<string, unknown> }[])
+    .filter(ev => ev.type === 'org.matrix.msc3401.call.member' && Object.keys(ev.content).length > 0)).toEqual([]);
+
+  // 参加の印を送る権限が無い人は、SFU につながる前に断られる
+  const noPerm = await mx('/_matrix/client/v3/createRoom', { token: erinApi, body: { name: `${ROOM_NAME}-np`, preset: 'private_chat', invite: ['@frank:matrix.test'] } });
+  expect(noPerm.status).toBe(200);
+  expect((await mx(`/_matrix/client/v3/join/${encodeURIComponent(noPerm.json.room_id as string)}`, { token: frankApi, body: {} })).status).toBe(200);
+  await f.page.locator('button:has(.ti-arrow-left)').first().click();
+  await f.page.getByRole('button', { name: new RegExp(`${ROOM_NAME}-np`) }).click({ timeout: 30_000 });
+  await f.page.getByRole('button', { name: '通話を始める' }).click({ timeout: 30_000 });
+  await expect(f.page.getByText('このルームでは、通話に参加する権限がありません')).toBeVisible({ timeout: 30_000 });
+
+  // SFU を広告しない homeserver では、通話できないと出る
+  const g = await openMatrixTab(browser);
+  await g.page.route('**/_matrix/client/*/rtc/transports', r => r.fulfill({ status: 404, contentType: 'application/json', body: '{"errcode":"M_UNRECOGNIZED"}' }));
+  await loginMatrix(g.page, 'erin');
+  // 権限の無いルームも同じ名前で始まるので、完全一致で選ぶ
+  await g.page.getByRole('button', { name: ROOM_NAME, exact: true }).click({ timeout: 30_000 });
+  await expect(g.page.getByText('このhomeserverは通話に対応していません')).toBeVisible({ timeout: 30_000 });
+
+  for (const t of [e, f, g]) {
+    expect(t.problems, 'no CSP violations or uncaught errors').toEqual([]);
+    await t.ctx.close();
+  }
+});

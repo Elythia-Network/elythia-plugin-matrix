@@ -44,10 +44,31 @@ services:
   synapse:
     image: *synapse
     environment: {SYNAPSE_CONFIG_PATH: /data/homeserver.yaml}
-    volumes: ["synapse:/data"]
+    volumes: ["synapse:/data", "./lk-jwt-as.yaml:/lk-jwt-as.yaml:ro"]
     ports: ["127.0.0.1:18008:8008"]
     healthcheck: {test: ["CMD", "curl", "-fsS", "http://localhost:8008/health"], interval: 3s, timeout: 3s, retries: 40}
     depends_on: {synapse-init: {condition: service_completed_successfully}}
+
+  # 通話の SFU と、そのトークンを出す lk-jwt-service (Elythia-Network/elythia#4488)
+  livekit:
+    image: livekit/livekit-server:v1.13.11@sha256:25cd902de7cacbd5f1f779f6a6ac1eae20ba8f56b0935934ce6b0ab80d1e3d20
+    command: ["--config", "/etc/livekit.yaml"]
+    volumes: ["./livekit.yaml:/etc/livekit.yaml:ro"]
+
+  lk-jwt:
+    image: ghcr.io/element-hq/lk-jwt-service:0.11.0@sha256:72fe4465669c0cd5ebd2ade5466f6d03737543b370fc9978c80088009765f037
+    environment:
+      # Synapse の matrix_rtc.transports の url と文字列で一致させる
+      LIVEKIT_URL: wss://livekit.test
+      LIVEKIT_KEY: e2e_livekit_key
+      LIVEKIT_SECRET: e2e_livekit_secret_0123456789abcdef
+      LIVEKIT_AS_REGISTRATION_FILE: /lk-jwt-as.yaml
+      LIVEKIT_HS_SERVER_NAME: matrix.test
+      LIVEKIT_CS_API_URL_OVERRIDES: matrix.test=http://synapse:8008
+      # livekit.test (nginx) の証明書を出した CA
+      SSL_CERT_FILE: /certs/ca.crt
+    volumes: ["./lk-jwt-as.yaml:/lk-jwt-as.yaml:ro", "${E2E_CERTS:?}:/certs:ro"]
+    depends_on: {synapse: {condition: service_healthy}, livekit: {condition: service_started}}
 
   # elythia.test と matrix.test を TLS で受ける。ブラウザは両方の名前をここへ向ける
   # (playwright.config.ts の --host-resolver-rules)。
@@ -55,7 +76,9 @@ services:
     image: nginx:1.31-alpine
     volumes: ["./nginx.conf:/etc/nginx/conf.d/default.conf:ro", "${E2E_CERTS:?}:/certs:ro"]
     ports: ["127.0.0.1:18443:443"]
-    depends_on: {app: {condition: service_healthy}, synapse: {condition: service_healthy}}
+    # lk-jwt-service も、LiveKit の API を wss://livekit.test (の https) で呼ぶ
+    networks: {default: {aliases: [livekit.test]}}
+    depends_on: {app: {condition: service_healthy}, synapse: {condition: service_healthy}, lk-jwt: {condition: service_started}}
 
 volumes:
   synapse: {}
