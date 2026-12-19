@@ -37,27 +37,34 @@ async function send(token: string, room: string, content: unknown) {
 
 // --- 通話の確かめ方 (Elythia-Network/elythia#4489)
 
-// LiveKit の API (twirp)。鍵は livekit.yaml と同じ
+// LiveKit の API (twirp)。鍵は livekit.yaml と同じ。2 つ目の SFU (#4491) も同じ鍵
 const LIVEKIT_API = 'http://127.0.0.1:18788';
+const LIVEKIT2_API = 'http://127.0.0.1:18789';
 function lkToken(video: Record<string, unknown>): string {
   const b64 = (v: unknown) => Buffer.from(JSON.stringify(v)).toString('base64url');
   const now = Math.floor(Date.now() / 1000);
   const body = `${b64({ alg: 'HS256', typ: 'JWT' })}.${b64({ iss: 'e2e_livekit_key', nbf: now - 10, exp: now + 600, video })}`;
   return `${body}.${createHmac('sha256', 'e2e_livekit_secret_0123456789abcdef').update(body).digest('base64url')}`;
 }
-async function lk(method: string, video: Record<string, unknown>, body: unknown) {
-  const res = await fetch(`${LIVEKIT_API}/twirp/livekit.RoomService/${method}`, { method: 'POST', headers: { Authorization: `Bearer ${lkToken(video)}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+async function lk(method: string, video: Record<string, unknown>, body: unknown, api = LIVEKIT_API) {
+  const res = await fetch(`${api}/twirp/livekit.RoomService/${method}`, { method: 'POST', headers: { Authorization: `Bearer ${lkToken(video)}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   expect(res.status, method).toBe(200);
   return res.json();
 }
 type LkTrack = { type?: string; encryption?: string };
 /** The audio tracks the SFU forwards, with how each is encrypted ('NONE' when not). */
-async function lkAudioTracks(): Promise<string[]> {
+async function lkAudioTracks(api = LIVEKIT_API): Promise<string[]> {
   const out: string[] = [];
-  const { rooms = [] } = await lk('ListRooms', { roomList: true }, {}) as { rooms?: { name: string }[] };
+  for (const p of await lkParticipants(api)) out.push(...p.audio);
+  return out;
+}
+/** Everyone connected to the SFU, with how each of their audio tracks is encrypted. */
+async function lkParticipants(api = LIVEKIT_API): Promise<{ room: string; identity: string; audio: string[] }[]> {
+  const out: { room: string; identity: string; audio: string[] }[] = [];
+  const { rooms = [] } = await lk('ListRooms', { roomList: true }, {}, api) as { rooms?: { name: string }[] };
   for (const { name } of rooms) {
-    const { participants = [] } = await lk('ListParticipants', { roomAdmin: true, room: name }, { room: name }) as { participants?: { tracks?: LkTrack[] }[] };
-    for (const p of participants) for (const t of p.tracks ?? []) if (t.type === 'AUDIO') out.push(t.encryption ?? 'NONE');
+    const { participants = [] } = await lk('ListParticipants', { roomAdmin: true, room: name }, { room: name }, api) as { participants?: { identity: string; tracks?: LkTrack[] }[] };
+    for (const p of participants) out.push({ room: name, identity: p.identity, audio: (p.tracks ?? []).filter(t => t.type === 'AUDIO').map(t => t.encryption ?? 'NONE') });
   }
   return out;
 }
@@ -675,4 +682,246 @@ test('call: when the microphone is denied, the real reason is shown and nothing 
 
   expect(e.problems, 'no CSP violations or uncaught errors').toEqual([]);
   await e.ctx.close();
+});
+
+// --- 旧形式の transport と、参加者ごとに違う SFU (Elythia-Network/elythia#4491)
+
+// homeserver が transports のエンドポイントを持たず、.well-known で旧形式の transport
+// (livekit_service_url) だけを広告している (matrix.org と同じ) ように見せる
+// matrix.test の .well-known が、JWT service として serviceUrl を広告しているように見せる
+// (OpenID のトークンを渡してよい先。Synapse 自身は .well-known に rtc_foci を書かない)
+async function advertiseJwtService(page: Page, serviceUrl: string) {
+  await page.route('https://matrix.test/.well-known/matrix/client', r => r.fulfill({
+    status: 200, contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' },
+    body: JSON.stringify({ 'm.homeserver': { base_url: 'https://matrix.test' }, 'org.matrix.msc4143.rtc_foci': [{ type: 'livekit', livekit_service_url: serviceUrl }] }),
+  }));
+}
+
+async function advertiseLegacyTransport(page: Page, serviceUrl: string) {
+  await page.route('**/_matrix/client/*/rtc/transports', r => r.fulfill({ status: 404, contentType: 'application/json', body: '{"errcode":"M_UNRECOGNIZED"}' }));
+  await page.route('https://matrix.test/.well-known/matrix/client', r => r.fulfill({
+    status: 200, contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' },
+    body: JSON.stringify({ 'm.homeserver': { base_url: 'https://matrix.test' }, 'org.matrix.msc4143.rtc_foci': [{ type: 'livekit', livekit_service_url: serviceUrl }] }),
+  }));
+}
+
+test('call: a homeserver that advertises only a legacy transport in .well-known', async ({ browser }) => {
+  const ROOM_NAME = `lcall-${Date.now().toString(36)}`;
+  const erinApi = await mxLogin('erin');
+  const frankApi = await mxLogin('frank');
+  const room = await mx('/_matrix/client/v3/createRoom', { token: erinApi, body: {
+    name: ROOM_NAME, preset: 'private_chat', invite: ['@frank:matrix.test'],
+    power_level_content_override: { events: { 'org.matrix.msc3401.call.member': 0 } },
+  } });
+  expect(room.status).toBe(200);
+  const roomId = room.json.room_id as string;
+  expect((await mx(`/_matrix/client/v3/join/${encodeURIComponent(roomId)}`, { token: frankApi, body: {} })).status).toBe(200);
+
+  const e = await openMatrixTab(browser);
+  const f = await openMatrixTab(browser);
+  await loginMatrix(e.page, 'erin');
+  await loginMatrix(f.page, 'frank');
+  for (const t of [e, f]) await advertiseLegacyTransport(t.page, 'https://lk-jwt.test');
+  for (const t of [e, f]) await t.page.getByRole('button', { name: new RegExp(ROOM_NAME) }).click({ timeout: 30_000 });
+
+  await e.page.getByRole('button', { name: '通話を始める' }).click({ timeout: 30_000 });
+  await expect(e.page.getByTestId('matrix-call-active')).toBeVisible({ timeout: 30_000 });
+  await expect(f.page.getByText('通話に1人が参加しています')).toBeVisible({ timeout: 30_000 });
+  await f.page.getByRole('button', { name: '通話に参加する' }).click();
+  await expectHearing(e.page, 1);
+  await expectHearing(f.page, 1);
+
+  // 旧形式のトークン (/sfu/get) で、SFU 上の名前は「ユーザー ID:端末 ID」。古いクライアントは
+  // この名前で参加者を見分ける。同じ SFU の相手には、受け取るだけの接続を作らない
+  await expect.poll(async () => (await lkParticipants()).map(p => `${p.identity.replace(/:[^:]+$/, ':DEVICE')} ${p.audio.length}`).sort(), { timeout: 30_000 })
+    .toEqual(['@erin:matrix.test:DEVICE 1', '@frank:matrix.test:DEVICE 1']);
+  // 印には、広告された transport と、Ruma のクライアントが求める livekit_alias を載せる
+  const state = await mx(`/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/state`, { token: erinApi });
+  const foci = (state.json as { type: string; content: { foci_preferred?: unknown[] } }[])
+    .filter(ev => ev.type === 'org.matrix.msc3401.call.member' && ev.content.foci_preferred != null)
+    .map(ev => ev.content.foci_preferred);
+  expect(foci).toEqual([
+    [{ type: 'livekit', livekit_service_url: 'https://lk-jwt.test', livekit_alias: roomId }],
+    [{ type: 'livekit', livekit_service_url: 'https://lk-jwt.test', livekit_alias: roomId }],
+  ]);
+
+  for (const t of [e, f]) await t.page.getByRole('button', { name: '退出する' }).click();
+  for (const t of [e, f]) {
+    expect(t.problems, 'no CSP violations or uncaught errors').toEqual([]);
+    await t.ctx.close();
+  }
+});
+
+test('call: participants on different SFUs hear each other through subscriber connections, encrypted', async ({ browser }) => {
+  const ROOM_NAME = `mcall-${Date.now().toString(36)}`;
+  const erinApi = await mxLogin('erin');
+  const frankApi = await mxLogin('frank');
+  const room = await mx('/_matrix/client/v3/createRoom', { token: erinApi, body: {
+    name: ROOM_NAME, preset: 'private_chat', invite: ['@frank:matrix.test'],
+    initial_state: [{ type: 'm.room.encryption', state_key: '', content: { algorithm: 'm.megolm.v1.aes-sha2' } }],
+    power_level_content_override: { events: { 'org.matrix.msc3401.call.member': 0 } },
+  } });
+  expect(room.status).toBe(200);
+  const roomId = room.json.room_id as string;
+  expect((await mx(`/_matrix/client/v3/join/${encodeURIComponent(roomId)}`, { token: frankApi, body: {} })).status).toBe(200);
+
+  const e = await openMatrixTab(browser);
+  const f = await openMatrixTab(browser);
+  await loginMatrix(e.page, 'erin');
+  await loginMatrix(f.page, 'frank');
+  // erin は homeserver が広告する SFU (livekit.test) を、frank は旧形式の 2 つ目の SFU
+  // (livekit2.test) を使う。どちらも matrix.test の利用者なので、連合でのトークンの取得は
+  // ここでは通らない。erin は、matrix.test が lk-jwt2.test を広告していると知っているので、
+  // frank の SFU へ OpenID のトークンを渡す
+  await advertiseLegacyTransport(f.page, 'https://lk-jwt2.test');
+  await advertiseJwtService(e.page, 'https://lk-jwt2.test');
+  for (const t of [e, f]) await t.page.getByRole('button', { name: new RegExp(ROOM_NAME) }).click({ timeout: 30_000 });
+
+  await e.page.getByRole('button', { name: '通話を始める' }).click({ timeout: 30_000 });
+  await expect(f.page.getByText('通話に1人が参加しています')).toBeVisible({ timeout: 30_000 });
+  await f.page.getByRole('button', { name: '通話に参加する' }).click();
+  for (const t of [e, f]) await expect(t.page.getByTestId('matrix-call-encryption')).toHaveText(/暗号化しています/, { timeout: 30_000 });
+  await expectHearing(e.page, 1);
+  await expectHearing(f.page, 1);
+
+  // それぞれ自分の SFU で暗号化した声を送り、相手の SFU には受け取るだけでつながる
+  const shape = async (api: string) => (await lkParticipants(api))
+    .map(p => `${p.identity.startsWith('@') ? p.identity.replace(/:[^:]+$/, ':DEVICE') : 'hashed'} ${p.audio.join(',') || 'none'}`).sort();
+  await expect.poll(() => shape(LIVEKIT_API), { timeout: 30_000 }).toEqual(['hashed GCM', 'hashed none']);
+  await expect.poll(() => shape(LIVEKIT2_API), { timeout: 30_000 }).toEqual(['@frank:matrix.test:DEVICE GCM', 'hashed none']);
+
+  // 2 つ目の SFU が erin の受け取る接続を切っても、erin はつなぎ直して、また聞ける。
+  // 鍵は配り直されないので、つなぎ直した接続には、それまでに届いた鍵を渡し直す必要がある
+  const sub = (await lkParticipants(LIVEKIT2_API)).find(p => !p.identity.startsWith('@'));
+  expect(sub).toBeDefined();
+  await lk('RemoveParticipant', { roomAdmin: true, room: sub!.room }, { room: sub!.room, identity: sub!.identity }, LIVEKIT2_API);
+  await expect(e.page.getByTestId('matrix-call-remote-audio')).toHaveAttribute('data-count', '0', { timeout: 30_000 });
+  // つなぎ直しは 10 秒後 (続けて失敗していれば 20 秒、40 秒と伸びる)
+  await expect(e.page.getByTestId('matrix-call-remote-audio')).toHaveAttribute('data-count', '1', { timeout: 45_000 });
+  await expectHearing(e.page, 1);
+  await expect(e.page.getByTestId('matrix-call-active')).toBeVisible();
+
+  // frank が抜けると、erin は使わなくなった 2 つ目の SFU への接続を切る
+  await f.page.getByRole('button', { name: '退出する' }).click();
+  await expect(e.page.getByTestId('matrix-call-remote-audio')).toHaveAttribute('data-count', '0', { timeout: 30_000 });
+  await expect.poll(async () => (await lkParticipants(LIVEKIT2_API)).length, { timeout: 30_000 }).toBe(0);
+  await expect(e.page.getByTestId('matrix-call-active')).toBeVisible();
+
+  await e.page.getByRole('button', { name: '退出する' }).click();
+  for (const t of [e, f]) {
+    expect(t.problems, 'no CSP violations or uncaught errors').toEqual([]);
+    await t.ctx.close();
+  }
+});
+
+test('call: a member reaching the same LiveKit room another way shares our connection instead of echoing us', async ({ browser }) => {
+  const ROOM_NAME = `scall-${Date.now().toString(36)}`;
+  const erinApi = await mxLogin('erin');
+  const frankApi = await mxLogin('frank');
+  const room = await mx('/_matrix/client/v3/createRoom', { token: erinApi, body: {
+    name: ROOM_NAME, preset: 'private_chat', invite: ['@frank:matrix.test'],
+    power_level_content_override: { events: { 'org.matrix.msc3401.call.member': 0 } },
+  } });
+  expect(room.status).toBe(200);
+  const roomId = room.json.room_id as string;
+  expect((await mx(`/_matrix/client/v3/join/${encodeURIComponent(roomId)}`, { token: frankApi, body: {} })).status).toBe(200);
+
+  const e = await openMatrixTab(browser);
+  const f = await openMatrixTab(browser);
+  await loginMatrix(e.page, 'erin');
+  await loginMatrix(f.page, 'frank');
+  // frank の homeserver は url と livekit_service_url の両方を広告し、get_token には対応して
+  // いない (移行の途中)。frank は JWT service へ切り替えて送り、印には使った形だけを載せる。
+  // erin は homeserver 経由 (url) で送る。どちらも同じ LiveKit のルームに行き着くので、
+  // 印の取り方は違っても、2 本目の接続は作らない
+  await f.page.route('**/_matrix/client/*/rtc/transports', r => r.fulfill({ status: 200, contentType: 'application/json',
+    body: JSON.stringify({ transports: [{ type: 'livekit', url: 'wss://livekit.test', livekit_service_url: 'https://lk-jwt.test' }] }) }));
+  await f.page.route('**/rtc/livekit/get_token', r => r.fulfill({ status: 404, contentType: 'application/json', body: '{"errcode":"M_UNRECOGNIZED"}' }));
+  // erin は frank の SFU (lk-jwt.test) へトークンを取りに行き、自分の接続と同じルームだと知る
+  await advertiseJwtService(e.page, 'https://lk-jwt.test');
+  const askedService: string[] = [];
+  e.page.on('request', r => { if (r.url().startsWith('https://lk-jwt.test/')) askedService.push(new URL(r.url()).pathname); });
+  for (const t of [e, f]) await t.page.getByRole('button', { name: new RegExp(ROOM_NAME) }).click({ timeout: 30_000 });
+  await e.page.getByRole('button', { name: '通話を始める' }).click({ timeout: 30_000 });
+  await expect(f.page.getByText('通話に1人が参加しています')).toBeVisible({ timeout: 30_000 });
+  await f.page.getByRole('button', { name: '通話に参加する' }).click();
+  await expectHearing(e.page, 1);
+  await expectHearing(f.page, 1);
+  const shape = async () => (await lkParticipants())
+    .map(p => `${p.identity.startsWith('@') ? p.identity.replace(/:[^:]+$/, ':DEVICE') : 'hashed'} ${p.audio.length}`).sort();
+  await expect.poll(shape, { timeout: 30_000 }).toEqual(['@frank:matrix.test:DEVICE 1', 'hashed 1']);
+  await expect.poll(() => askedService, { timeout: 30_000 }).toContain('/get_token');
+  // 少し待っても、自分の声が返ってきたり、相手の声が二重になったりしない
+  await e.page.waitForTimeout(3000);
+  expect(await shape()).toEqual(['@frank:matrix.test:DEVICE 1', 'hashed 1']);
+  for (const t of [e, f]) await expect(t.page.getByTestId('matrix-call-remote-audio')).toHaveAttribute('data-count', '1');
+  const state = await mx(`/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/state`, { token: erinApi });
+  const frankFoci = (state.json as { type: string; sender: string; content: { foci_preferred?: unknown[] } }[])
+    .filter(ev => ev.type === 'org.matrix.msc3401.call.member' && ev.sender === '@frank:matrix.test' && ev.content.foci_preferred != null)
+    .map(ev => ev.content.foci_preferred);
+  expect(frankFoci).toEqual([[{ type: 'livekit', livekit_service_url: 'https://lk-jwt.test', livekit_alias: roomId }]]);
+
+  for (const t of [e, f]) await t.page.getByRole('button', { name: '退出する' }).click();
+  for (const t of [e, f]) {
+    expect(t.problems, 'no CSP violations or uncaught errors').toEqual([]);
+    await t.ctx.close();
+  }
+});
+
+test('call: our OpenID token goes only to JWT services that the member\'s homeserver advertises', async ({ browser }) => {
+  const ROOM_NAME = `tcall-${Date.now().toString(36)}`;
+  const erinApi = await mxLogin('erin');
+  const frankApi = await mxLogin('frank');
+  const room = await mx('/_matrix/client/v3/createRoom', { token: erinApi, body: {
+    name: ROOM_NAME, preset: 'private_chat', invite: ['@frank:matrix.test'],
+    power_level_content_override: { events: { 'org.matrix.msc3401.call.member': 0 } },
+  } });
+  expect(room.status).toBe(200);
+  const roomId = room.json.room_id as string;
+  expect((await mx(`/_matrix/client/v3/join/${encodeURIComponent(roomId)}`, { token: frankApi, body: {} })).status).toBe(200);
+
+  const e = await openMatrixTab(browser);
+  const f = await openMatrixTab(browser);
+  await loginMatrix(e.page, 'erin');
+  await loginMatrix(f.page, 'frank');
+  // erin から見ると、frank の homeserver (matrix.test) の .well-known は、はじめは読めない
+  // (一時的な障害)。読めないのは「広告が無い」のと同じにしない。その後は、rtc_foci を
+  // 持たない 404 になる。matrix.test はエンドポイントでは SFU を広告していて、JWT service は
+  // 広告していないので、同じ homeserver の frank の印にある service は信頼しない
+  let wellKnownDown = true;
+  let wellKnownReads = 0;
+  await e.page.route('https://matrix.test/.well-known/matrix/client', r => {
+    wellKnownReads++;
+    return r.fulfill({ status: wellKnownDown ? 503 : 404, headers: { 'Access-Control-Allow-Origin': '*' }, body: '' });
+  });
+  const sentToService2: string[] = [];
+  e.page.on('request', r => { if (r.url().startsWith('https://lk-jwt2.test/')) sentToService2.push(r.url()); });
+  await advertiseLegacyTransport(f.page, 'https://lk-jwt2.test');
+  for (const t of [e, f]) await t.page.getByRole('button', { name: new RegExp(ROOM_NAME) }).click({ timeout: 30_000 });
+  await e.page.getByRole('button', { name: '通話を始める' }).click({ timeout: 30_000 });
+  await expect(f.page.getByText('通話に1人が参加しています')).toBeVisible({ timeout: 30_000 });
+  await f.page.getByRole('button', { name: '通話に参加する' }).click();
+
+  // frank は erin の SFU (homeserver 経由) で erin を聞ける。erin は frank の印を受け取っても、
+  // frank の SFU へトークンを送らないので、frank を聞けない
+  await expectHearing(f.page, 1);
+  await expect(e.page.getByTestId('matrix-call-members')).toContainText('frank', { timeout: 30_000 });
+  await e.page.waitForTimeout(3000);
+  expect(sentToService2).toEqual([]);
+  expect(wellKnownReads).toBeGreaterThan(0);
+  // 読めなかった結果は覚えていないので、つなぎ直すとき (10 秒か 20 秒後) に読み直す。
+  // 404 と分かっても送らない
+  wellKnownDown = false;
+  const readsBefore = wellKnownReads;
+  await expect.poll(() => wellKnownReads, { timeout: 45_000 }).toBeGreaterThan(readsBefore);
+  await e.page.waitForTimeout(1000);
+  expect(sentToService2).toEqual([]);
+  await expect(e.page.getByTestId('matrix-call-remote-audio')).toHaveAttribute('data-count', '0');
+  expect((await lkParticipants(LIVEKIT2_API)).map(p => p.identity.replace(/:[^:]+$/, ':DEVICE'))).toEqual(['@frank:matrix.test:DEVICE']);
+
+  for (const t of [e, f]) await t.page.getByRole('button', { name: '退出する' }).click();
+  for (const t of [e, f]) {
+    expect(t.problems, 'no CSP violations or uncaught errors').toEqual([]);
+    await t.ctx.close();
+  }
 });

@@ -24,7 +24,7 @@ compose() { docker compose -f compose.yml "$@"; }
 
 cleanup() {
   mkdir -p "$LOGS"
-  for s in app migrate synapse nginx livekit lk-jwt; do
+  for s in app migrate synapse nginx livekit lk-jwt livekit2 lk-jwt2; do
     compose logs --no-color "$s" > "$LOGS/$s.log" 2>&1 || true
   done
   compose down -v --remove-orphans >/dev/null 2>&1 || true
@@ -41,7 +41,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=matrix-plugin-e2e-ca
   -keyout "$E2E_CERTS/ca.key" -out "$E2E_CERTS/ca.crt" 2>/dev/null
 openssl req -newkey rsa:2048 -nodes -subj /CN=elythia.test \
   -keyout "$E2E_CERTS/tls.key" -out "$E2E_CERTS/tls.csr" 2>/dev/null
-printf 'subjectAltName=DNS:elythia.test,DNS:matrix.test,DNS:livekit.test\nbasicConstraints=CA:FALSE\n' > "$E2E_CERTS/ext.cnf"
+printf 'subjectAltName=DNS:elythia.test,DNS:matrix.test,DNS:livekit.test,DNS:lk-jwt.test,DNS:livekit2.test,DNS:lk-jwt2.test\nbasicConstraints=CA:FALSE\n' > "$E2E_CERTS/ext.cnf"
 openssl x509 -req -in "$E2E_CERTS/tls.csr" -CA "$E2E_CERTS/ca.crt" -CAkey "$E2E_CERTS/ca.key" -CAcreateserial \
   -days 2 -extfile "$E2E_CERTS/ext.cnf" -out "$E2E_CERTS/tls.crt" 2>/dev/null
 rm -- "$E2E_CERTS/ca.key" "$E2E_CERTS/tls.csr" "$E2E_CERTS/ext.cnf"

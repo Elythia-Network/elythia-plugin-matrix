@@ -54,10 +54,13 @@ make build
 
 ルームの画面の上に、通話の欄が出る。「通話を始める」(ほかの人が通話していれば「通話に参加する」)を押すと、マイクを使って通話に入る。
 
-- 通話は、Element Callと同じMatrixRTCの方式で、利用者のhomeserverが広告するLiveKitのSFUを通す(`/_matrix/client/v1/rtc/transports`)。SFUを広告していないhomeserverでは、通話できないと出る
+- 通話は、Element Callと同じMatrixRTCの方式で、利用者のhomeserverが広告するLiveKitのSFUを通す(`/_matrix/client/v1/rtc/transports`)。このエンドポイントが使えない(無い、または使えるSFUを返さない)homeserverでは、サーバー名(ポートを除く)の`.well-known/matrix/client`にある`org.matrix.msc4143.rtc_foci`を見る(matrix.orgはこちらだけで広告している)。どちらにも無ければ、通話できないと出る
+- SFUのトークンは、新しい形式のtransport(SFUの`url`)なら自分のhomeserverから取る。旧形式のtransport(lk-jwt-serviceの`livekit_service_url`)なら、OpenIDのトークンを渡して、そのserviceから取る(Elythia-Network/elythia#4491)。旧形式では、声を送る接続は`/sfu/get`で取り、SFU上の名前は`ユーザーID:端末ID`になる(古いクライアントはこの名前で参加者を見分ける)。受け取るだけの接続は`/get_token`で取る。Element Callと同じ
+- **参加者ごとにSFUが違ってよい。** 自分の声は自分のSFUへ送り、ほかの参加者の声は、その人の参加の印に書かれたSFUに受け取るだけの接続を作って聞く(Element Callと同じ)。別のhomeserverの利用者と話すため。同じLiveKitのルームに行き着く参加者は1つの接続にまとめ(トークンの中身で見分ける)、使われなくなった接続は切る。つなげなかったSFUには、10秒から5分まで間を伸ばしながらつなぎ直す。自分のhomeserverが`/rtc/livekit/get_token`に対応していなければ、新しい形式(`url`)だけのSFUを使う参加者の声は聞けない(Element Callと同じ)
+- **ほかの参加者の旧形式のSFUへは、その人のhomeserverが`.well-known`で広告しているJWT serviceにだけ、OpenIDのトークンを渡す。** 参加の印は参加者が自由に書けるので、書かれた先へそのまま渡さない(Element Callより厳しい)。`.well-known`に`rtc_foci`が無い(404を含む)homeserverの利用者は、クライアントの既定のserviceを使っているとみなし、そのまま渡す。ただし自分と同じhomeserverの利用者なら、homeserverがtransportsのエンドポイントで広告しているserviceも合わせて見る(エンドポイントで広告しているなら、広告が無いとはみなさない。ほかのhomeserverのエンドポイントは認証が要るので読めない)。`.well-known`を読めなかったとき(CORSのヘッダーの無い応答を含む)は渡さず、つなぎ直すときに読み直す。広告と違うserviceを使っている参加者の声は聞けない
 - **暗号化したルームでは、通話の音声も参加者ごとの鍵で暗号化する**(Elythia-Network/elythia#4489)。鍵は暗号化したto-deviceのメッセージで配り、参加者が退出すると作り直す(参加のときは、今の鍵が作られてから10秒たっていれば作り直す。SDKの既定)。自分の音声は暗号化してSFUへ送る。暗号化した通話に暗号化していない音声で入ってきた相手の声は、再生しない。暗号化していないルームでは、メディアも暗号化しない。Element CallとElement Xと同じ決め方(ルームが暗号化されているかで決める)。通話の欄に、暗号化しているかが出る
 - 暗号化したルームの通話には、WebRTCのメディアを途中で変換する機能(Insertable StreamsかRTCRtpScriptTransform)に対応したブラウザが要る。対応していなければ、通話できないと出る
-- 今は音声だけ。Element Callとの相互運用は#4491で対応する。Element Callの利用者と話せるかは、まだ確かめていない
+- 今は音声だけ。Element CallとElement Xの利用者と話せるかは、まだ実機で確かめていない(Elythia-Network/elythia#4491)
 - **ルームやMatrixの画面を離れても、通話は続く**(Elythia-Network/elythia#4494)。Elythiaのどの画面にも、上部の帯(本体の`app:banner`)に通話中であることが出て、そこからMatrixの画面へ戻ったり、通話から抜けたりできる。Matrixの画面へ戻ると、通話しているルームが開く。通話できるのは、タブごとに1つのルームだけ
 - **タブを閉じると、通話から抜ける。** 閉じるとき(`pagehide`)に、予約した退出をすぐに送らせる。ページが閉じても送られるよう、`keepalive`のfetchで送る。LiveKitの、ページを離れるときの自動の切断は止め、退出を送らせてからSFUから抜ける。アクセストークンが切れた直後だと退出が断られ、予約どおり18秒で抜ける
 - **退出を送れずに落ちたとき(回線が切れた、ブラウザが落ちた)も、18秒以内に通話から抜ける**(Elythia-Network/elythia#4490)。SDKは参加するときに、homeserverへ退出を予約し(delayed events、MSC4140)、通話の間は予約を延ばし続ける。延ばすのが止まると、homeserverが退出を送る。時間はElement Callと同じ「18秒で発火、4秒ごとに延ばす」にした。SDKの既定(8秒・5秒)では、延ばすのに1回失敗するだけで、ほかの人から退出したように見えるため
@@ -100,6 +103,8 @@ make build
 cd frontend
 pnpm install --lockfile-only --ignore-scripts --ignore-workspace --config.minimum-release-age=10080
 ```
+
+**`matrix-js-sdk`と`livekit-client`を上げるときは、e2e(`e2e/run.sh`)を流す。** 通話(MatrixRTC)のAPIは実験的で、版が上がると壊れやすい。e2eは、通話の参加と退出、メディアの暗号化、旧形式のtransport、参加者ごとに違うSFUを確かめる。Element Callの利用者と話せるかは、e2eでは確かめられないので、上げたら実機でも確かめる。
 
 7日たっていない版は、Elythiaの`frontend/plugin-deps.yaml`に例外として書かれていれば入る(Elythia-Network/elythia#4486)。その版でlockfileを作るときは、同じ版だけを例外にする。
 

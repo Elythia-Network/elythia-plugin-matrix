@@ -1,0 +1,13 @@
+# 2 つ目の lk-jwt-service (Elythia-Network/elythia#4491)。旧形式のトークン (/sfu/get、
+# /get_token) だけを出すので、Synapse からの転送 (MSC4512) は持たない。参加しているかの
+# 問い合わせ (MSC4502) に使うので、application service として登録する。
+id: lk-jwt-service-2
+as_token: e2e_as_token_2
+hs_token: e2e_hs_token_2
+sender_localpart: _lk_jwt_service_2
+namespaces:
+  users:
+    - exclusive: false
+      regex: ".*"
+url: http://lk-jwt2:8080
+io.element.msc4502.scopes: ["urn:matrix:client:io.element.msc4502:rooms:is_joined"]
