@@ -49,7 +49,7 @@ export default defineConfig({
 		screenshot: 'only-on-failure',
 		launchOptions: {
 			args: [
-				'--host-resolver-rules=MAP elythia.test 127.0.0.1:18443, MAP matrix.test 127.0.0.1:18443, MAP livekit.test 127.0.0.1:18443',
+				'--host-resolver-rules=MAP elythia.test 127.0.0.1:18443, MAP matrix.test 127.0.0.1:18443, MAP livekit.test 127.0.0.1:18443, MAP lk-jwt.test 127.0.0.1:18443, MAP livekit2.test 127.0.0.1:18443, MAP lk-jwt2.test 127.0.0.1:18443',
 				// 通話 (Elythia-Network/elythia#4488): 許可のダイアログを出さず、偽のマイクを使う
 				'--use-fake-ui-for-media-stream',
 				'--use-fake-device-for-media-stream',

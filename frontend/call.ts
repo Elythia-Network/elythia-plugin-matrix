@@ -9,6 +9,11 @@
 // 参加の印は MatrixRTC の state event (Element Call の既定と同じ compatibility モード)、
 // 音声は LiveKit の SFU を通す。暗号化したルームでは、メディアも参加者ごとの鍵で
 // 暗号化する (#4489)。
+//
+// **SFU は参加者ごとに違ってよい (#4491)。** Element Call と同じく、自分の声は自分の
+// transport の SFU へ送り、ほかの参加者の声は、その人の印に書かれた transport の SFU に
+// 受け取るだけの接続を作って聞く。別の homeserver の利用者は、それぞれ自分の
+// homeserver の SFU で話すため。
 
 import { BaseKeyProvider, Room as LiveKitRoom, RoomEvent as LiveKitEvent, Track, isE2EESupported } from 'livekit-client';
 import type { RemoteTrack } from 'livekit-client';
@@ -17,7 +22,9 @@ import { MatrixRTCSessionEvent, MembershipManagerEvent, Status } from 'matrix-js
 import type { CallMembershipIdentityParts } from 'matrix-js-sdk/lib/matrixrtc/EncryptionManager.js';
 import type { MatrixClient, Room } from 'matrix-js-sdk';
 import { isStaleOwnKey, mayPlayRemoteTrack } from './mediaKeys.js';
-import type { CallTransport } from './rtc.js';
+import { advertisedServicesFor } from './rtc.js';
+import { authKey, chooseAuth, getSfuToken, mayShareOpenId, pickTransport, retryDelay, serverOf, tokenTarget } from './sfu.js';
+import type { CallTransport, SfuAuth } from './sfu.js';
 
 /** A call this device has joined. */
 export type ActiveCall = {
@@ -66,34 +73,72 @@ const LEAVE_TIMEOUT_MS = 5000;
 // 委任が働かないと印がその間残るので使わない
 const DELAYED_LEAVE = { delayedLeaveEventDelayMs: 18_000, delayedLeaveEventRestartMs: 4_000 };
 
-/**
- * Feeds the per-participant media keys of a MatrixRTC session to LiveKit.
- * The options match Element Call, whose participants must decrypt our media.
- */
-class MatrixKeyProvider extends BaseKeyProvider {
-	// 取り込みは非同期なので、届いた順に渡す。順序が入れ替わると、古い鍵が
-	// 「今の鍵」になり、相手の新しい鍵で暗号化した音声を復号できなくなる
-	private queue: Promise<void> = Promise.resolve();
+// homeserver が /rtc/livekit/get_token に対応していない
+function isTokenEndpointMissing(err: unknown): boolean {
+	const e = err as { httpStatus?: number; errcode?: string };
+	return e.httpStatus === 404 || e.httpStatus === 405 || e.errcode === 'M_UNRECOGNIZED';
+}
 
+// ほかの参加者の SFU への接続が、これだけ続いてから切れたら、失敗の回数を戻す
+const STABLE_CONNECTION_MS = 60_000;
+
+// LiveKit に渡す、接続ごとの鍵の受け渡し。オプションは Element Call と同じ (相手が復号できるように)
+class RoomKeyProvider extends BaseKeyProvider {
 	constructor() {
 		super({ ratchetWindowSize: 10, keyringSize: 256 });
 	}
 
+	set(material: CryptoKey, backendIdentity: string, index: number): void {
+		this.onSetEncryptionKey(material, backendIdentity, index);
+	}
+}
+
+/**
+ * Feeds the per-participant media keys of a MatrixRTC session to the LiveKit
+ * connections of the call, each through its own RoomKeyProvider.
+ * **接続ごとに分ける。** LiveKit は鍵の受け渡しに購読を足し、接続を捨てても外さない。
+ * 1 つを共有すると、閉じた接続が通話の終わりまで残る
+ */
+class MatrixKeyProvider {
+	// 取り込みは非同期なので、届いた順に渡す。順序が入れ替わると、古い鍵が
+	// 「今の鍵」になり、相手の新しい鍵で暗号化した音声を復号できなくなる
+	private queue: Promise<void> = Promise.resolve();
+	// 取り込んだ鍵。後から作った接続にも、届いた順に渡す
+	private readonly keys = new Map<string, { material: CryptoKey; backendIdentity: string; index: number }>();
+	private readonly rooms = new Set<RoomKeyProvider>();
+
 	/**
-	 * Hands a key to LiveKit, which makes it the current key of that participant
-	 * (the one our own media is encrypted with). `onSet` runs once LiveKit has it.
+	 * Hands a key to every connection, which makes it the current key of that
+	 * participant (the one our own media is encrypted with). `onSet` runs once
+	 * the connections have it.
 	 */
 	setMediaKey(key: Uint8Array<ArrayBuffer>, index: number, backendIdentity: string, onSet?: (index: number) => void): void {
 		this.queue = this.queue
 			.then(async () => {
 				const material = await crypto.subtle.importKey('raw', key, 'HKDF', false, ['deriveBits', 'deriveKey']);
-				this.onSetEncryptionKey(material, backendIdentity, index);
+				const id = `${backendIdentity}\n${index}`;
+				// 同じ番号の鍵を作り直したら、後から渡す順でも最後にする
+				this.keys.delete(id);
+				this.keys.set(id, { material, backendIdentity, index });
+				for (const r of this.rooms) r.set(material, backendIdentity, index);
 				onSet?.(index);
 			})
 			// 1つの鍵の失敗で、後の鍵を止めない。取り込めない鍵の相手は無音になるので、手がかりを残す
 			.catch((err: unknown) => {
 				console.warn(`[matrix] could not use the media key ${index} of ${backendIdentity}`, err);
 			});
+	}
+
+	/** A key provider for a new connection, holding every key so far. */
+	forRoom(): RoomKeyProvider {
+		const r = new RoomKeyProvider();
+		for (const k of this.keys.values()) r.set(k.material, k.backendIdentity, k.index);
+		this.rooms.add(r);
+		return r;
+	}
+
+	release(r: RoomKeyProvider): void {
+		this.rooms.delete(r);
 	}
 }
 
@@ -127,44 +172,235 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 		if (!isE2EESupported()) throw new Error('このブラウザは、暗号化した通話に対応していません');
 	}
 
-	const { jwt } = await client.getLivekitToken({ url: transport.url, room_id: room.roomId, slot_id: session.slotId, member_id: memberId });
+	// join に渡す自分の印。SDK は自分の鍵を、このオブジェクトを添えて出す
+	const own = { userId, deviceId, memberId };
+	const ownServer = serverOf(userId);
+	const tokenFor = { roomId: room.roomId, slotId: session.slotId, own, ownServer };
+
+	// 自分の声を送る SFU のトークン。url と livekit_service_url の両方があれば、まず
+	// homeserver に頼み、homeserver が対応していなければ JWT service から取る
+	let ownAuth = chooseAuth(transport, ownServer, true);
+	if (ownAuth == null) throw new Error('このhomeserverは通話に対応していません');
+	let publisherToken: { url: string; jwt: string };
+	try {
+		publisherToken = await getSfuToken(client, ownAuth, tokenFor, 'publisher');
+	} catch (err) {
+		const fallback = chooseAuth(transport, ownServer, false);
+		if (ownAuth.kind !== 'csApi' || fallback?.kind !== 'openID' || !isTokenEndpointMissing(err)) throw err;
+		ownAuth = fallback;
+		publisherToken = await getSfuToken(client, ownAuth, tokenFor, 'publisher');
+	}
+	// ほかの参加者の SFU にも、自分の SFU と同じ取り方を優先する (Element Call と同じ)
+	const csApiUsable = ownAuth.kind === 'csApi';
+	const ownKey = authKey(ownAuth);
+	const publisherTarget = tokenTarget(publisherToken.url, publisherToken.jwt);
 
 	const keyProvider = encrypted ? new MatrixKeyProvider() : null;
-	// worker は通話ごとに作る。dispose() で止まる
+	const roomKeys = new Map<LiveKitRoom, RoomKeyProvider>();
+	const audio = new Map<RemoteTrack, { el: HTMLMediaElement; lk: LiveKitRoom }>();
+	let leaving = false;
+	const dropAudio = (track: RemoteTrack): void => {
+		const a = audio.get(track);
+		if (a == null) return;
+		track.detach(a.el);
+		a.el.remove();
+		audio.delete(track);
+	};
+	// 接続を作る。worker は接続ごとに作り、dispose() で止まる
 	// **ページを離れるときの切断は、こちらで行う** (onPageHide)。LiveKit に任せると、
 	// pagehide より先の beforeunload で切り、その知らせで退出が走って、予約した退出を
 	// 送る前に pagehide の処理が外れる (実測)
-	const lk = new LiveKitRoom({
-		disconnectOnPageLeave: false,
-		...(keyProvider == null ? {} : { encryption: { keyProvider, worker: new E2EEWorker() } }),
-	});
-	const audio = new Map<RemoteTrack, HTMLMediaElement>();
-	let leaving = false;
-	lk.on(LiveKitEvent.TrackSubscribed, (track, publication) => {
-		if (track.kind !== Track.Kind.Audio) return;
-		if (!mayPlayRemoteTrack(encrypted, publication.isEncrypted)) {
-			console.warn(`[matrix] not playing an unencrypted track in an encrypted call: ${publication.trackSid}`);
-			return;
+	// selfIdentity: この接続の SFU 上の自分の名前。自分の声を送る接続の名前と合わせて、
+	// その名前から届いた音声は鳴らさない (同じルームに 2 本でつながったときの守り)。
+	// **名前は接続ごとに見る。** トークンの中身は相手の SFU が決められるので、ほかの
+	// 参加者の名前を書かれても、その接続の中でしか効かないようにする
+	const newLiveKitRoom = (selfIdentity: string | null): LiveKitRoom => {
+		const keys = keyProvider?.forRoom() ?? null;
+		const r = new LiveKitRoom({
+			disconnectOnPageLeave: false,
+			...(keys == null ? {} : { encryption: { keyProvider: keys, worker: new E2EEWorker() } }),
+		});
+		if (keys != null) roomKeys.set(r, keys);
+		r.on(LiveKitEvent.TrackSubscribed, (track, publication, participant) => {
+			if (track.kind !== Track.Kind.Audio || leaving) return;
+			if (participant.identity === selfIdentity || participant.identity === publisherTarget?.identity) return;
+			if (!mayPlayRemoteTrack(encrypted, publication.isEncrypted)) {
+				console.warn(`[matrix] not playing an unencrypted track in an encrypted call: ${publication.trackSid}`);
+				return;
+			}
+			const el = track.attach();
+			audioHost.appendChild(el);
+			audio.set(track, { el, lk: r });
+			callbacks.onRemoteAudio(audio.size);
+		});
+		r.on(LiveKitEvent.TrackUnsubscribed, track => {
+			if (!audio.has(track)) return;
+			dropAudio(track);
+			callbacks.onRemoteAudio(audio.size);
+		});
+		return r;
+	};
+	// 切った接続の音声は、知らせを待たずに外す
+	const dropAudioOf = (r: LiveKitRoom): void => {
+		let changed = false;
+		for (const [track, a] of [...audio]) {
+			if (a.lk !== r) continue;
+			dropAudio(track);
+			changed = true;
 		}
-		const el = track.attach();
-		audioHost.appendChild(el);
-		audio.set(track, el);
-		callbacks.onRemoteAudio(audio.size);
-	});
-	lk.on(LiveKitEvent.TrackUnsubscribed, track => {
-		const el = audio.get(track);
-		if (el == null) return;
-		track.detach(el);
-		el.remove();
-		audio.delete(track);
-		callbacks.onRemoteAudio(audio.size);
-	});
+		if (changed && !leaving) callbacks.onRemoteAudio(audio.size);
+	};
+	const closeRoom = (r: LiveKitRoom): Promise<void> => {
+		dropAudioOf(r);
+		const keys = roomKeys.get(r);
+		roomKeys.delete(r);
+		if (keys != null) keyProvider?.release(keys);
+		// 既定の stopTracks でマイクも止める。dispose() は E2EE の worker も止める
+		return r.disconnect().finally(() => r.dispose());
+	};
+
+	const lk = newLiveKitRoom(publisherTarget?.identity ?? null);
 	lk.on(LiveKitEvent.Disconnected, () => {
 		if (!leaving) callbacks.onDisconnected('通話のサーバーとの接続が切れました');
 	});
 
-	// join に渡す自分の印。SDK は自分の鍵を、このオブジェクトを添えて出す
-	const own = { userId, deviceId, memberId };
+	// ほかの参加者の SFU への、受け取るだけの接続。同じトークンの取り方の参加者は 1 本に
+	// まとめる。自分の SFU の参加者は、自分の接続で聞こえる。取り方が違っても行き着く
+	// LiveKit のルームが同じなら (トークンの中身で分かる)、つながずに相乗りする (lk が null)
+	// connectedAt: つながった時刻。しばらく続いてから切れたときだけ、失敗の回数を戻す
+	type Subscriber = { lk: LiveKitRoom | null; closed: boolean; target: string | null; connectedAt?: number };
+	const subscribers = new Map<string, Subscriber>();
+	// つなげなかった回数と、次につなぎ直す時刻。続けて失敗するほど間を空ける
+	// sendersRefused: OpenID のトークンを渡せずに断ったときの、参加者の homeserver の一覧。
+	// 一覧が変われば (広告している homeserver の参加者が来れば)、待たずに試し直す
+	const failures = new Map<string, { count: number; nextAt: number; sendersRefused?: string }>();
+	const sendersKey = (senders: Set<string>): string => [...senders].sort().join('\n');
+	let retryTimer: number | undefined;
+	const scheduleRetry = (): void => {
+		window.clearTimeout(retryTimer);
+		retryTimer = undefined;
+		if (leaving) return;
+		let next = Infinity;
+		// つなぎ直している最中のものは、決着するまで待たない
+		for (const [key, f] of failures) if (!subscribers.has(key)) next = Math.min(next, f.nextAt);
+		if (next === Infinity) return;
+		// 時刻の精度が落とされていても、早すぎて空振りしないよう少し遅らせる
+		retryTimer = window.setTimeout(() => {
+			retryTimer = undefined;
+			reconcileSubscribers();
+		}, Math.max(0, next - Date.now()) + 50);
+	};
+	// 閉じた接続に相乗りしていたものも外す。まだ要るなら、次の reconcile でつなぎ直す。
+	// 外したキーを返す
+	const dropRiders = (target: string | null): string[] => {
+		if (target == null) return [];
+		const dropped: string[] = [];
+		for (const [key, s] of [...subscribers]) {
+			if (s.lk != null || s.target !== target) continue;
+			subscribers.delete(key);
+			dropped.push(key);
+		}
+		return dropped;
+	};
+	const closeSubscriber = (key: string): void => {
+		const s = subscribers.get(key);
+		if (s == null) return;
+		subscribers.delete(key);
+		s.closed = true;
+		if (s.lk == null) return;
+		dropRiders(s.target);
+		void closeRoom(s.lk).catch(() => {});
+	};
+	// OpenID のトークンを渡してよい service か。自分の SFU の service と、参加者の
+	// homeserver が広告している (または何も広告していない) service だけ
+	const mayShareOpenIdWith = async (serviceUrl: string, senders: Set<string>): Promise<boolean> => {
+		if (ownAuth.kind === 'openID' && ownAuth.serviceUrl === serviceUrl) return true;
+		for (const server of senders) {
+			if (mayShareOpenId(serviceUrl, await advertisedServicesFor(client, server))) return true;
+		}
+		return false;
+	};
+	const openSubscriber = async (key: string, auth: SfuAuth, senders: Set<string>): Promise<void> => {
+		const s: Subscriber = { lk: null, closed: false, target: null };
+		subscribers.set(key, s);
+		// permanent: 自分の homeserver が対応していない。参加者が変わるまでつなぎ直さない
+		const fail = (permanent: boolean, sendersRefused?: string): void => {
+			if (subscribers.get(key) === s) subscribers.delete(key);
+			s.closed = true;
+			// しばらくつながっていたなら、続けての失敗とは数えない
+			if (s.connectedAt !== undefined && Date.now() - s.connectedAt >= STABLE_CONNECTION_MS) failures.delete(key);
+			const count = (failures.get(key)?.count ?? 0) + 1;
+			const failure = { count, nextAt: permanent ? Infinity : Date.now() + retryDelay(count), sendersRefused };
+			failures.set(key, failure);
+			if (s.lk != null) {
+				// 相乗りしていたものも、同じ壊れたルームへすぐに向かわないよう、同じだけ待つ
+				for (const rider of dropRiders(s.target)) failures.set(rider, { ...failure, sendersRefused: undefined });
+				void closeRoom(s.lk).catch(() => {});
+			}
+			// 外した相乗りをつなぎ直し、次の時刻を決め直す
+			reconcileSubscribers();
+		};
+		try {
+			if (auth.kind === 'openID' && !(await mayShareOpenIdWith(auth.serviceUrl, senders))) {
+				if (s.closed) return;
+				console.warn(`[matrix] not sending our OpenID token to ${auth.serviceUrl}: the homeservers of its members do not advertise it`);
+				fail(false, sendersKey(senders));
+				return;
+			}
+			if (s.closed) return;
+			const token = await getSfuToken(client, auth, tokenFor, 'subscriber');
+			if (s.closed) return;
+			const target = tokenTarget(token.url, token.jwt);
+			s.target = target?.room ?? null;
+			// 相乗りになっても失敗の回数は消さない (つながった接続が持つのではないので)
+			if (s.target != null && (s.target === publisherTarget?.room || [...subscribers.values()].some(o => o !== s && o.lk != null && o.target === s.target))) return;
+			const r = newLiveKitRoom(target?.identity ?? null);
+			s.lk = r;
+			// 相手の SFU から切れた。間を空けてつなぎ直す (自分の SFU とは違い、通話は続ける)
+			r.on(LiveKitEvent.Disconnected, () => {
+				if (!s.closed && !leaving) fail(false);
+			});
+			// setE2EEEnabled は呼ばない。自分の送るメディアの暗号化を決めるだけで、受け取った
+			// メディアの復号は、encryption を渡した接続なら LiveKit がトラックごとに行う
+			await r.connect(token.url, token.jwt);
+			s.connectedAt = Date.now();
+		} catch (err) {
+			// 途中で要らなくなった (相手が抜けた、退出した) ときは、失敗として数えない
+			if (s.closed) return;
+			console.warn('[matrix] could not connect to the SFU of another participant', err);
+			// 自分の homeserver が get_token を持たないときだけ、つなぎ直さない。持っているなら
+			// (自分の声もそれで送っている)、404 は相手の homeserver の側の理由で、一時的でありうる
+			fail(auth.kind === 'csApi' && !csApiUsable && isTokenEndpointMissing(err));
+		}
+	};
+	// 参加者の一覧から、つなぐべき SFU を決め、増えた分はつなぎ、減った分は切る
+	const reconcileSubscribers = (): void => {
+		if (leaving) return;
+		const wanted = new Map<string, { auth: SfuAuth; senders: Set<string> }>();
+		for (const m of session.memberships) {
+			if (m.userId === userId && m.deviceId === deviceId) continue;
+			const t = pickTransport(m.transports);
+			const sender = serverOf(m.sender);
+			const auth = t == null ? null : chooseAuth(t, sender, csApiUsable);
+			if (auth == null) continue;
+			const key = authKey(auth);
+			if (key === ownKey) continue;
+			const w = wanted.get(key) ?? { auth, senders: new Set<string>() };
+			w.senders.add(sender);
+			wanted.set(key, w);
+		}
+		for (const key of [...subscribers.keys()]) if (!wanted.has(key)) closeSubscriber(key);
+		for (const key of [...failures.keys()]) if (!wanted.has(key)) failures.delete(key);
+		const now = Date.now();
+		for (const [key, w] of wanted) {
+			if (subscribers.has(key)) continue;
+			const f = failures.get(key);
+			if (f?.sendersRefused !== undefined && f.sendersRefused !== sendersKey(w.senders)) failures.delete(key);
+			else if (f !== undefined && now < f.nextAt) continue;
+			void openSubscriber(key, w.auth, w.senders);
+		}
+		scheduleRetry();
+	};
 	// 自分の鍵も、ほかの参加者の鍵も、ここで届く (自分の鍵は join の後に作られる)
 	const onKey = (key: Uint8Array<ArrayBuffer>, index: number, membership: CallMembershipIdentityParts, backendIdentity: string): void => {
 		if (isStaleOwnKey(membership, own)) return;
@@ -194,6 +430,7 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 		if (present && connected) announced = true;
 		missing = announced && !present;
 		reportProbablyLeft();
+		reconcileSubscribers();
 	};
 	// 予約できたかは、SDK が実際に予約できたか (delay id があるか) で見る。SDK は
 	// /versions と capabilities を見て、使えなければ黙って予約なしで参加する
@@ -208,14 +445,18 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 	const onPageHide = (): void => {
 		if (leaving) return;
 		const token = client.getAccessToken();
-		if (delayId === undefined || token == null) {
+		const disconnectAll = (): void => {
+			for (const key of [...subscribers.keys()]) closeSubscriber(key);
 			void lk.disconnect().catch(() => {});
+		};
+		if (delayId === undefined || token == null) {
+			disconnectAll();
 			return;
 		}
 		const url = `${client.getHomeserverUrl().replace(/\/$/, '')}/_matrix/client/unstable/org.matrix.msc4140/delayed_events/${encodeURIComponent(delayId)}/send`;
 		void window.fetch(url, { method: 'POST', keepalive: true, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}' }).catch(() => {});
 		// 退出を送らせてから、SFU から抜ける (声を止める)
-		void lk.disconnect().catch(() => {});
+		disconnectAll();
 	};
 	const onStatus = (_old: Status, status: Status): void => {
 		if (status !== Status.Connected) return;
@@ -231,16 +472,18 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 		window.removeEventListener('pagehide', onPageHide);
 		session.off(MembershipManagerEvent.DelayIdChanged, onDelayId);
 		session.off(MembershipManagerEvent.StatusChanged, onStatus);
-		for (const [track, el] of audio) {
-			track.detach(el);
-			el.remove();
-		}
-		audio.clear();
-		// 既定の stopTracks でマイクも止める。dispose() は E2EE の worker も止める
+		window.clearTimeout(retryTimer);
+		retryTimer = undefined;
+		const closing = [...subscribers.values()].map(s => {
+			s.closed = true;
+			return s.lk == null ? Promise.resolve() : closeRoom(s.lk).catch(() => {});
+		});
+		subscribers.clear();
+		for (const track of [...audio.keys()]) dropAudio(track);
 		try {
-			await lk.disconnect();
+			await closeRoom(lk);
 		} finally {
-			await lk.dispose();
+			await Promise.all(closing);
 		}
 	};
 	// 参加の印を送れなかった (権限が変わったなど)。印の無いまま声を流さない
@@ -259,7 +502,7 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 	try {
 		// 鍵が届くまでは送らない (LiveKit は鍵の無いフレームを捨てる)
 		if (keyProvider != null) await lk.setE2EEEnabled(true);
-		await lk.connect(transport.url, jwt);
+		await lk.connect(publisherToken.url, publisherToken.jwt);
 		await lk.localParticipant.setMicrophoneEnabled(true);
 	} catch (err) {
 		// 自分で切るので、切断の知らせは出さない。出すと、本当の理由 (マイクを拒否された
@@ -274,7 +517,14 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 	session.on(MembershipManagerEvent.DelayIdChanged, onDelayId);
 	session.on(MembershipManagerEvent.StatusChanged, onStatus);
 	if (keyProvider != null) session.on(MatrixRTCSessionEvent.EncryptionKeyChanged, onKey);
-	session.join(own, [transport], { callIntent: 'm.audio', manageMediaKeys: encrypted, ...DELAYED_LEAVE });
+	// 旧形式の transport には livekit_alias も載せる。Ruma を使うクライアントの一部が
+	// まだ求める (Element Call と同じ)
+	// **実際に使った取り方の形を載せる。** homeserver が get_token に対応せず JWT service へ
+	// 切り替えたのに url を載せると、ほかの人は get_token で聞こうとして、聞けない
+	const usable = ownAuth.kind === 'openID' ? { type: transport.type, livekit_service_url: ownAuth.serviceUrl } : transport;
+	const published = usable.livekit_service_url != null ? { livekit_alias: room.roomId, ...usable } : usable;
+	session.join(own, [published], { callIntent: 'm.audio', manageMediaKeys: encrypted, ...DELAYED_LEAVE });
+	reconcileSubscribers();
 
 	return {
 		encrypted,

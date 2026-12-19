@@ -23,7 +23,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 		<span v-if="members.length > 0" :class="$style.state"><i class="ti ti-phone"></i> 通話に{{ members.length }}人が参加しています</span>
 		<MkButton small :disabled="callState.busy || transport === undefined" @click="join">{{ members.length > 0 ? '通話に参加する' : '通話を始める' }}</MkButton>
 	</template>
-	<span v-if="members.length > 0" :class="$style.members">{{ members.join(', ') }}</span>
+	<span v-if="members.length > 0" :class="$style.members" data-testid="matrix-call-members">{{ members.join(', ') }}</span>
 	<span v-if="callState.error !== ''" :class="$style.error">{{ callState.error }}</span>
 </div>
 </template>

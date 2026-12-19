@@ -44,7 +44,7 @@ services:
   synapse:
     image: *synapse
     environment: {SYNAPSE_CONFIG_PATH: /data/homeserver.yaml}
-    volumes: ["synapse:/data", "./lk-jwt-as.yaml:/lk-jwt-as.yaml:ro"]
+    volumes: ["synapse:/data", "./lk-jwt-as.yaml:/lk-jwt-as.yaml:ro", "./lk-jwt2-as.yaml:/lk-jwt2-as.yaml:ro"]
     ports: ["127.0.0.1:18008:8008"]
     healthcheck: {test: ["CMD", "curl", "-fsS", "http://localhost:8008/health"], interval: 3s, timeout: 3s, retries: 40}
     depends_on: {synapse-init: {condition: service_completed_successfully}}
@@ -72,15 +72,39 @@ services:
     volumes: ["./lk-jwt-as.yaml:/lk-jwt-as.yaml:ro", "${E2E_CERTS:?}:/certs:ro"]
     depends_on: {synapse: {condition: service_healthy}, livekit: {condition: service_started}}
 
+  # 2 つ目の SFU と、その lk-jwt-service (Elythia-Network/elythia#4491)。旧形式の
+  # transport (livekit_service_url) だけを広告する homeserver の SFU として使い、参加者
+  # ごとに SFU が違う通話を確かめる。ブラウザは .well-known の差し替えでここを知る
+  livekit2:
+    image: livekit/livekit-server:v1.13.11@sha256:25cd902de7cacbd5f1f779f6a6ac1eae20ba8f56b0935934ce6b0ab80d1e3d20
+    command: ["--config", "/etc/livekit.yaml"]
+    volumes: ["./livekit2.yaml:/etc/livekit.yaml:ro"]
+    ports: ["127.0.0.1:18789:7880"]
+
+  lk-jwt2:
+    image: ghcr.io/element-hq/lk-jwt-service:0.11.0@sha256:72fe4465669c0cd5ebd2ade5466f6d03737543b370fc9978c80088009765f037
+    environment:
+      LIVEKIT_URL: wss://livekit2.test
+      LIVEKIT_KEY: e2e_livekit_key
+      LIVEKIT_SECRET: e2e_livekit_secret_0123456789abcdef
+      # ルームに参加しているかを、この application service として Synapse に問い合わせる
+      LIVEKIT_AS_REGISTRATION_FILE: /lk-jwt-as.yaml
+      LIVEKIT_HS_SERVER_NAME: matrix.test
+      LIVEKIT_CS_API_URL_OVERRIDES: matrix.test=http://synapse:8008
+      SSL_CERT_FILE: /certs/ca.crt
+    volumes: ["./lk-jwt2-as.yaml:/lk-jwt-as.yaml:ro", "${E2E_CERTS:?}:/certs:ro"]
+    depends_on: {synapse: {condition: service_healthy}, livekit2: {condition: service_started}}
+
   # elythia.test と matrix.test を TLS で受ける。ブラウザは両方の名前をここへ向ける
   # (playwright.config.ts の --host-resolver-rules)。
   nginx:
     image: nginx:1.31-alpine
     volumes: ["./nginx.conf:/etc/nginx/conf.d/default.conf:ro", "${E2E_CERTS:?}:/certs:ro"]
     ports: ["127.0.0.1:18443:443"]
-    # lk-jwt-service も、LiveKit の API を wss://livekit.test (の https) で呼ぶ
-    networks: {default: {aliases: [livekit.test]}}
-    depends_on: {app: {condition: service_healthy}, synapse: {condition: service_healthy}, lk-jwt: {condition: service_started}}
+    # lk-jwt-service も、LiveKit の API を wss://livekit.test (の https) で呼ぶ。OpenID の
+    # トークンは、matrix.test の連合の API (https://matrix.test) で確かめる (#4491)
+    networks: {default: {aliases: [livekit.test, livekit2.test, matrix.test]}}
+    depends_on: {app: {condition: service_healthy}, synapse: {condition: service_healthy}, lk-jwt: {condition: service_started}, lk-jwt2: {condition: service_started}}
 
 volumes:
   synapse: {}
