@@ -46,3 +46,36 @@ export type LoginFormState = { address: string; busy: boolean; hasMethods: boole
 export function shouldFillDefault(s: LoginFormState): boolean {
 	return s.address.trim() === '' && !s.busy && !s.hasMethods;
 }
+
+/** What the control panel shows (#14). */
+export type AdminSettings = {
+	/** The value saved in the control panel ('' recommends none), or null when nothing is saved. */
+	defaultHomeserver: string | null;
+	/** The value in the config file, used while nothing is saved. */
+	configDefaultHomeserver: string | null;
+};
+
+function admin(): Call {
+	if (call == null) throw new Error('プラグインの準備ができていません');
+	return call;
+}
+
+/** Reads the settings of the control panel. Administrators only. */
+export async function loadAdminSettings(): Promise<AdminSettings> {
+	const res = await admin()('plugin/matrix/admin/settings', {});
+	const o = (typeof res === 'object' && res != null ? res : {}) as Record<string, unknown>;
+	return {
+		defaultHomeserver: typeof o.defaultHomeserver === 'string' ? o.defaultHomeserver : null,
+		configDefaultHomeserver: typeof o.configDefaultHomeserver === 'string' ? o.configDefaultHomeserver : null,
+	};
+}
+
+/** Saves the recommended homeserver ('' recommends none). */
+export async function saveDefaultHomeserver(value: string): Promise<void> {
+	await admin()('plugin/matrix/admin/settings/set', { defaultHomeserver: value });
+}
+
+/** Drops the saved value, going back to the config file. */
+export async function resetDefaultHomeserver(): Promise<void> {
+	await admin()('plugin/matrix/admin/settings/reset', {});
+}

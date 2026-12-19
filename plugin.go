@@ -8,7 +8,11 @@
 package matrix
 
 import (
+	"context"
+	"database/sql"
+	"errors"
 	"fmt"
+	"net/http"
 	"net/netip"
 	"regexp"
 	"strconv"
@@ -34,8 +38,16 @@ var Plugin = plugin.Definition{
 		// 通話の音声。
 		Microphone: true,
 	},
-	Routes: routes,
+	Migrations: migrations,
+	Routes:     routes,
 }
+
+// 管理画面で変えた設定 (#14)。キーごとに 1 行。
+var migrations = []plugin.Migration{
+	{Version: 1, SQL: `CREATE TABLE settings (key text PRIMARY KEY, value text NOT NULL)`},
+}
+
+const settingDefaultHomeserver = "defaultHomeserver"
 
 // config mirrors the `plugins.matrix` section of the instance config.
 type config struct {
@@ -115,19 +127,114 @@ func checkHomeserver(v string) error {
 	return fmt.Errorf("サーバー名 (matrix.example) か https の URL を書いてください (%q)", v)
 }
 
+// AdminSettings is what `POST /api/plugin/matrix/admin/settings` returns.
+type AdminSettings struct {
+	// DefaultHomeserver is the value saved in the control panel. Empty means
+	// "recommend none". nil when nothing has been saved.
+	DefaultHomeserver *string `json:"defaultHomeserver"`
+	// ConfigDefaultHomeserver is the value in the config file, used while
+	// nothing has been saved. nil when unset.
+	ConfigDefaultHomeserver *string `json:"configDefaultHomeserver"`
+}
+
+func optional(v string) *string {
+	if v == "" {
+		return nil
+	}
+	return &v
+}
+
+// savedSetting reads a value saved in the control panel. ok is false when
+// nothing has been saved.
+func savedSetting(ctx context.Context, db *sql.DB, key string) (value string, ok bool, err error) {
+	err = db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = $1`, key).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("read setting %s: %w", key, err)
+	}
+	return value, true, nil
+}
+
+// 管理画面の操作は管理者だけ (秘密の値と同じ)。画面はモデレーターにも見える
+func requireAdmin(req plugin.Request) error {
+	if !req.IsAdministrator() {
+		return plugin.Errorf(http.StatusForbidden, "管理者だけが変えられます")
+	}
+	return nil
+}
+
 func routes(ctx plugin.Context, r plugin.Router) error {
 	cfg, err := loadConfig(ctx)
 	if err != nil {
 		// 書き間違いに気付かないまま動くより、起動時に落ちた方がよい
 		return err
 	}
-	res := ConfigResponse{}
-	if cfg.DefaultHomeserver != "" {
-		res.DefaultHomeserver = &cfg.DefaultHomeserver
-	}
-	// 秘密の値ではないので、ログインしていなくても返す。host.api が POST 固定なので POST にする
-	r.POST("/config", func(plugin.Request) (any, error) {
+	db := ctx.Storage().DB()
+
+	// 秘密の値ではないので、ログインしていなくても返す。host.api が POST 固定なので POST にする。
+	// 管理画面で保存した値を先に見る。保存していなければ設定ファイルの値 (#7)。毎回読むので、
+	// 保存した値は再起動しなくても効く
+	r.POST("/config", func(req plugin.Request) (any, error) {
+		v, ok, err := savedSetting(req.Context(), db, settingDefaultHomeserver)
+		if err != nil {
+			// 読めなければ設定ファイルの値を返す。ログインの画面は、これが無くても動く
+			ctx.Logger().Warn("matrix: could not read the saved default homeserver; using the config file", "error", err)
+			ok = false
+		}
+		if !ok {
+			v = cfg.DefaultHomeserver
+		}
+		return ConfigResponse{DefaultHomeserver: optional(v)}, nil
+	})
+
+	r.POST("/admin/settings", func(req plugin.Request) (any, error) {
+		if err := requireAdmin(req); err != nil {
+			return nil, err
+		}
+		v, ok, err := savedSetting(req.Context(), db, settingDefaultHomeserver)
+		if err != nil {
+			return nil, err
+		}
+		res := AdminSettings{ConfigDefaultHomeserver: optional(cfg.DefaultHomeserver)}
+		if ok {
+			res.DefaultHomeserver = &v
+		}
 		return res, nil
+	})
+
+	r.POST("/admin/settings/set", func(req plugin.Request) (any, error) {
+		if err := requireAdmin(req); err != nil {
+			return nil, err
+		}
+		var body struct {
+			DefaultHomeserver string `json:"defaultHomeserver"`
+		}
+		if err := req.BindStrict(&body); err != nil {
+			return nil, plugin.Errorf(http.StatusBadRequest, "要求の形が正しくありません: %v", err)
+		}
+		v := strings.TrimSpace(body.DefaultHomeserver)
+		if err := checkHomeserver(v); err != nil {
+			return nil, plugin.Errorf(http.StatusBadRequest, "%v", err)
+		}
+		if _, err := db.ExecContext(req.Context(),
+			`INSERT INTO settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+			settingDefaultHomeserver, v); err != nil {
+			return nil, fmt.Errorf("save setting: %w", err)
+		}
+		return nil, nil
+	})
+
+	// 管理画面で保存した値を消し、設定ファイルの値に戻す
+	r.POST("/admin/settings/reset", func(req plugin.Request) (any, error) {
+		if err := requireAdmin(req); err != nil {
+			return nil, err
+		}
+		if _, err := db.ExecContext(req.Context(), `DELETE FROM settings WHERE key = $1`, settingDefaultHomeserver); err != nil {
+			return nil, fmt.Errorf("reset setting: %w", err)
+		}
+		return nil, nil
 	})
 	return nil
 }

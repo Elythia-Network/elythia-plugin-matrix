@@ -21,6 +21,14 @@ export default definePlugin({
 			navIcon: 'ti ti-messages',
 		},
 		{
+			// 勧める homeserver をいつでも変えられるようにする (#14)
+			path: '/',
+			component: defineAsyncComponent(() => import('./AdminPage.vue')),
+			admin: true,
+			navTitle: 'Matrix',
+			navIcon: 'ti ti-messages',
+		},
+		{
 			// OAuth のログインから戻る先。ナビには出さない
 			path: '/callback',
 			component: defineAsyncComponent(() => import('./CallbackPage.vue')),

@@ -7,7 +7,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { initServerConfig, loadDefaultHomeserver, readDefaultHomeserver, shouldFillDefault } from './serverConfig.ts';
+import { initServerConfig, loadAdminSettings, loadDefaultHomeserver, readDefaultHomeserver, resetDefaultHomeserver, saveDefaultHomeserver, shouldFillDefault } from './serverConfig.ts';
 
 test('readDefaultHomeserver takes only a non-empty string', () => {
 	assert.equal(readDefaultHomeserver({ defaultHomeserver: ' matrix.example ' }), 'matrix.example');
@@ -44,4 +44,28 @@ test('shouldFillDefault leaves the form alone once the user has started', () => 
 	assert.equal(shouldFillDefault({ ...idle, address: 'm' }), false, 'typing');
 	assert.equal(shouldFillDefault({ ...idle, busy: true }), false, 'looking up');
 	assert.equal(shouldFillDefault({ ...idle, hasMethods: true }), false, 'already found');
+});
+
+test('the control panel reads and writes the recommended homeserver through the plugin backend', async () => {
+	const asked: [string, unknown][] = [];
+	let reply: unknown = { defaultHomeserver: '', configDefaultHomeserver: 'matrix.example' };
+	initServerConfig(async (endpoint, params) => {
+		asked.push([endpoint, params]);
+		return reply;
+	});
+	assert.deepEqual(await loadAdminSettings(), { defaultHomeserver: '', configDefaultHomeserver: 'matrix.example' }, 'an empty saved value is kept (recommends none)');
+	reply = { defaultHomeserver: null, configDefaultHomeserver: null };
+	assert.deepEqual(await loadAdminSettings(), { defaultHomeserver: null, configDefaultHomeserver: null });
+	reply = null;
+	assert.deepEqual(await loadAdminSettings(), { defaultHomeserver: null, configDefaultHomeserver: null });
+	await saveDefaultHomeserver('other.example');
+	await resetDefaultHomeserver();
+	assert.deepEqual(asked.slice(-2), [
+		['plugin/matrix/admin/settings/set', { defaultHomeserver: 'other.example' }],
+		['plugin/matrix/admin/settings/reset', {}],
+	]);
+	initServerConfig(async () => {
+		throw new Error('管理者だけが変えられます');
+	});
+	await assert.rejects(loadAdminSettings(), /管理者/);
 });

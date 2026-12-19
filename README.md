@@ -42,6 +42,8 @@ plugins:
 
 - `defaultHomeserver`: サーバー名(`matrix.example`。ポート付き、IPアドレスも可。国際化ドメインはpunycodeで書く)か、httpsのURL(`https://matrix.example`)。利用者は別のhomeserverに書き換えられる。勧めたhomeserverが応答しなくても、エラーは出さない。形が正しくなければ、APIを受けるElythiaのプロセスの起動が止まる
 
+勧めるhomeserverは、コントロールパネルの「Matrix」(`/admin/plugin/matrix`)からも変えられる(elythia-plugin-matrix#14)。保存した値はプラグインのDBに置き、再起動しなくても、次に開いたログインの画面から使われる。保存した値は設定ファイルの値より優先し、空で保存すると何も勧めない。一度保存すると、その後に設定ファイルの値を書き換えても効かない(設定ファイルの値と同じ値で保存したときも)。「設定ファイルの値に戻す」で、保存した値を消せる。変えられるのは管理者だけ(画面はモデレーターにも見えるが、保存はできない)。
+
 ## 使い方
 
 1. 「Matrix」を開き、使っているhomeserverのアドレス(`matrix.org`など。`@alice:matrix.org`のようなIDでもよい)を入れる。運営者が`defaultHomeserver`を書いていれば、それが入った状態で開く

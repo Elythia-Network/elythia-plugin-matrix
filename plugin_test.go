@@ -44,7 +44,7 @@ func TestConfigReturnsDefaultHomeserver(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			h := plugintest.New(t).WithName(Name).WithConfig(tc.config).Routes(Plugin)
+			h := plugintest.New(t).WithName(Name).WithConfig(tc.config).WithDB(testDB(t)).Routes(Plugin)
 			res, err := h.Call(t, "POST /config", plugintest.Request{Body: `{}`})
 			if err != nil {
 				t.Fatal(err)
@@ -116,4 +116,97 @@ func deref(p *string) string {
 		return "<nil>"
 	}
 	return *p
+}
+
+func callConfig(t *testing.T, h plugintest.Handlers) *string {
+	t.Helper()
+	res, err := h.Call(t, "POST /config", plugintest.Request{Body: `{}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res.(ConfigResponse).DefaultHomeserver
+}
+
+// TestAdminSettingsOverrideTheConfigFile checks the control panel's value
+// wins without a restart, an empty one recommends nothing, and resetting
+// goes back to the config file (#14).
+func TestAdminSettingsOverrideTheConfigFile(t *testing.T) {
+	h := plugintest.New(t).WithName(Name).WithConfig(map[string]any{"defaultHomeserver": "matrix.example"}).WithDB(testDB(t)).Routes(Plugin)
+	admin := func(path, body string) (any, error) {
+		return h.Call(t, "POST "+path, plugintest.Request{UserID: "admin", Administrator: true, Body: body})
+	}
+
+	if got := deref(callConfig(t, h)); got != "matrix.example" {
+		t.Fatalf("before saving: %s, want the config file's value", got)
+	}
+	res, err := admin("/admin/settings", `{}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := res.(AdminSettings); s.DefaultHomeserver != nil || deref(s.ConfigDefaultHomeserver) != "matrix.example" {
+		t.Fatalf("settings before saving = %v / %v", deref(s.DefaultHomeserver), deref(s.ConfigDefaultHomeserver))
+	}
+
+	if _, err := admin("/admin/settings/set", `{"defaultHomeserver":" other.example "}`); err != nil {
+		t.Fatal(err)
+	}
+	if got := deref(callConfig(t, h)); got != "other.example" {
+		t.Fatalf("after saving: %s", got)
+	}
+	res, _ = admin("/admin/settings", `{}`)
+	if s := res.(AdminSettings); deref(s.DefaultHomeserver) != "other.example" {
+		t.Fatalf("saved = %s", deref(s.DefaultHomeserver))
+	}
+
+	// 空で保存すると「勧めない」。設定ファイルの値には戻らない
+	if _, err := admin("/admin/settings/set", `{"defaultHomeserver":""}`); err != nil {
+		t.Fatal(err)
+	}
+	if got := callConfig(t, h); got != nil {
+		t.Fatalf("after saving empty: %s, want none", *got)
+	}
+	res, _ = admin("/admin/settings", `{}`)
+	if s := res.(AdminSettings); s.DefaultHomeserver == nil || *s.DefaultHomeserver != "" {
+		t.Fatalf("saved empty = %v, want an empty saved value", s.DefaultHomeserver)
+	}
+
+	if _, err := admin("/admin/settings/reset", `{}`); err != nil {
+		t.Fatal(err)
+	}
+	if got := deref(callConfig(t, h)); got != "matrix.example" {
+		t.Fatalf("after reset: %s, want the config file's value", got)
+	}
+}
+
+// TestAdminSettingsAreForAdministratorsOnly keeps moderators and users out,
+// and checks the value the same way as the config file.
+func TestAdminSettingsAreForAdministratorsOnly(t *testing.T) {
+	h := plugintest.New(t).WithName(Name).WithDB(testDB(t)).Routes(Plugin)
+	for _, path := range []string{"/admin/settings", "/admin/settings/set", "/admin/settings/reset"} {
+		for name, req := range map[string]plugintest.Request{
+			"user":      {UserID: "u", Body: `{"defaultHomeserver":"evil.example"}`},
+			"moderator": {UserID: "m", Moderator: true, Body: `{"defaultHomeserver":"evil.example"}`},
+			"anonymous": {Body: `{"defaultHomeserver":"evil.example"}`},
+		} {
+			if _, err := h.Call(t, "POST "+path, req); err == nil || !strings.Contains(err.Error(), "管理者") {
+				t.Errorf("%s %s: err = %v, want forbidden", name, path, err)
+			}
+		}
+	}
+	if got := callConfig(t, h); got != nil {
+		t.Fatalf("a refused save took effect: %s", *got)
+	}
+
+	for _, v := range []string{"http://matrix.example", "12345", "matrix example"} {
+		_, err := h.Call(t, "POST /admin/settings/set", plugintest.Request{UserID: "a", Administrator: true, Body: `{"defaultHomeserver":"` + v + `"}`})
+		if err == nil {
+			t.Errorf("%q was saved", v)
+		}
+	}
+	if _, err := h.Call(t, "POST /admin/settings/set", plugintest.Request{UserID: "a", Administrator: true, Body: `{"defaultHomeserver":"x","extra":1}`}); err == nil {
+		t.Error("an unknown field was accepted")
+	}
+	if got := callConfig(t, h); got != nil {
+		t.Fatalf("a malformed value took effect: %s", *got)
+	}
 }

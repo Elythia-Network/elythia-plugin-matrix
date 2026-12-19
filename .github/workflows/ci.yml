@@ -34,6 +34,29 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # 管理画面で変えた設定を DB に置く (#14)。そのテストを本物の PostgreSQL で流す
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: mk
+          POSTGRES_PASSWORD: mk
+          POSTGRES_DB: misskey_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      TEST_DB_HOST: localhost
+      TEST_DB_PORT: 5432
+      TEST_DB_NAME: misskey_test
+      TEST_DB_USER: mk
+      TEST_DB_PASS: mk
+      # DB に繋がらないと skip する作り。この変数があると skip せずに落ちる (skip を緑にしない)
+      MK_PLUGIN_TESTS_REQUIRE_DB: "1"
 
 
     steps:
