@@ -2,6 +2,7 @@
 	"name": "elythia-plugin-matrix-frontend",
 	"private": true,
 	"dependencies": {
+		"@sapphi-red/web-noise-suppressor": "0.4.2",
 		"livekit-client": "2.26.3",
 		"matrix-js-sdk": "45.4.0",
 		"qrcode-generator": "2.0.4"

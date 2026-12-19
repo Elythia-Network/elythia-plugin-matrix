@@ -154,3 +154,25 @@ export function takePendingSso(kv: KV | null = storage('session'), now = Date.no
 		return null;
 	}
 }
+
+const NOISE_SUPPRESSION_KEY = 'elythia-plugin-matrix:noise-suppression';
+
+/**
+ * Whether to run the microphone through RNNoise in calls, as set on this
+ * device. On unless turned off (#4496).
+ */
+export function loadNoiseSuppression(kv: KV | null = storage('local')): boolean {
+	try {
+		return kv?.getItem(NOISE_SUPPRESSION_KEY) !== 'off';
+	} catch {
+		return true;
+	}
+}
+
+export function saveNoiseSuppression(on: boolean, kv: KV | null = storage('local')): void {
+	try {
+		kv?.setItem(NOISE_SUPPRESSION_KEY, on ? 'on' : 'off');
+	} catch {
+		// 保存できないブラウザでは、このタブの間だけ効く
+	}
+}

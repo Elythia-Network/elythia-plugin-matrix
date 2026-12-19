@@ -11,6 +11,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 		<span v-else :class="$style.muted" data-testid="matrix-call-encryption"><i class="ti ti-lock-open"></i> 暗号化していません</span>
 		<span :class="$style.muted" data-testid="matrix-call-remote-audio" :data-count="callState.remoteAudio">受信している音声: {{ callState.remoteAudio }}</span>
 		<MkButton small danger :disabled="callState.busy" @click="leaveCall">退出する</MkButton>
+		<span :class="$style.muted" data-testid="matrix-call-noise" :data-mode="callState.noiseMode ?? undefined">{{ noiseLabel }}</span>
 		<span v-if="callState.probablyLeft" :class="$style.error" data-testid="matrix-call-probably-left">homeserverとつながらないため、ほかの人からは退出したように見えています</span>
 		<span v-if="callState.delayedLeave === false" :class="$style.muted" data-testid="matrix-call-no-delayed-leave">このhomeserverは退出の予約に対応していません。回線が切れたりブラウザが落ちたりすると、通話中のまま残ることがあります</span>
 	</template>
@@ -23,6 +24,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 		<span v-if="members.length > 0" :class="$style.state"><i class="ti ti-phone"></i> 通話に{{ members.length }}人が参加しています</span>
 		<MkButton small :disabled="callState.busy || transport === undefined" @click="join">{{ members.length > 0 ? '通話に参加する' : '通話を始める' }}</MkButton>
 	</template>
+	<MkSwitch :modelValue="callState.noiseSuppression" :disabled="callState.busy || callState.noiseSwitching" data-testid="matrix-call-noise-switch" @update:modelValue="setNoiseSuppression">マイクのノイズ除去(RNNoise)</MkSwitch>
 	<span v-if="members.length > 0" :class="$style.members" data-testid="matrix-call-members">{{ members.join(', ') }}</span>
 	<span v-if="callState.error !== ''" :class="$style.error">{{ callState.error }}</span>
 </div>
@@ -33,10 +35,10 @@ import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue';
 import { MatrixRTCSessionEvent } from 'matrix-js-sdk/lib/matrixrtc/index.js';
 import type { MatrixRTCSession } from 'matrix-js-sdk/lib/matrixrtc/index.js';
 import type { MatrixClient, Room } from 'matrix-js-sdk';
-import { MkButton } from '@/plugin-api.js';
+import { MkButton, MkSwitch } from '@/plugin-api.js';
 import { findCallTransport } from './rtc.js';
 import type { CallTransport } from './rtc.js';
-import { callState, leaveCall, startCall } from './callState.js';
+import { callState, leaveCall, setNoiseSuppression, startCall } from './callState.js';
 
 const props = defineProps<{
 	client: MatrixClient;
@@ -52,6 +54,13 @@ let unmounted = false;
 // このルームの通話に、このタブが参加しているか。**ルームや画面を離れても通話は続く**
 // (Elythia-Network/elythia#4494)。抜けるのは、退出を押したとき (帯からも押せる)
 const here = computed(() => callState.call != null && callState.roomId === props.room.roomId);
+
+const noiseLabel = computed(() => {
+	if (callState.noiseSwitching) return 'ノイズ除去: 切り替えています';
+	if (callState.noiseMode === 'rnnoise') return 'ノイズ除去: RNNoise';
+	if (callState.noiseSuppression && callState.noiseMode === 'browser') return 'ノイズ除去: RNNoiseを使えなかったため、ブラウザ標準のものを使っています';
+	return 'ノイズ除去: ブラウザ標準';
+});
 
 const members = computed(() => {
 	void tick.value;
