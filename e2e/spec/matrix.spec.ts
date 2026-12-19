@@ -93,8 +93,9 @@ async function remoteLevels(page: Page): Promise<number[]> {
     return levels;
   });
 }
-// 偽のマイクの音が届いているか。送る側のノイズ除去が一定の音を弱めるので、届いた音の
-// RMS は 0.02 ほど (実測)。復号できないフレームは捨てられ、0 になる
+// 偽のマイクの音が届いているか。送る側のノイズ除去 (既定は RNNoise、#4496) が一定の音を
+// 弱める。ブラウザ標準のノイズ除去だけのときの RMS は 0.02 ほどだった (実測)。復号できない
+// フレームは捨てられ、0 になる
 async function expectHearing(page: Page, voices: number) {
   await expect.poll(async () => {
     const levels = await remoteLevels(page);
@@ -918,6 +919,116 @@ test('call: our OpenID token goes only to JWT services that the member\'s homese
   expect(sentToService2).toEqual([]);
   await expect(e.page.getByTestId('matrix-call-remote-audio')).toHaveAttribute('data-count', '0');
   expect((await lkParticipants(LIVEKIT2_API)).map(p => p.identity.replace(/:[^:]+$/, ':DEVICE'))).toEqual(['@frank:matrix.test:DEVICE']);
+
+  for (const t of [e, f]) await t.page.getByRole('button', { name: '退出する' }).click();
+  for (const t of [e, f]) {
+    expect(t.problems, 'no CSP violations or uncaught errors').toEqual([]);
+    await t.ctx.close();
+  }
+});
+
+// --- マイクのノイズ除去 (Elythia-Network/elythia#4496)
+
+// マイクを開いたときの制約を、ページの中で記録する (LiveKit が getUserMedia に渡したもの)
+async function recordMicConstraints(page: Page) {
+  await page.evaluate(() => {
+    const w = window as unknown as { __mic: unknown[]; __micTracks: MediaStreamTrack[] };
+    w.__mic = [];
+    w.__micTracks = [];
+    const orig = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+    navigator.mediaDevices.getUserMedia = async (c?: MediaStreamConstraints) => {
+      w.__mic.push(JSON.parse(JSON.stringify(c?.audio ?? null)));
+      const stream = await orig(c);
+      w.__micTracks.push(...stream.getAudioTracks());
+      return stream;
+    };
+  });
+}
+
+// 開いたマイクのうち、まだ止まっていないものの数
+async function liveMicTracks(page: Page): Promise<number> {
+  return page.evaluate(() => (window as unknown as { __micTracks: MediaStreamTrack[] }).__micTracks.filter(t => t.readyState === 'live').length);
+}
+
+// 最後に開いたマイクで、ブラウザ標準のノイズ除去 (noiseSuppression と、それより優先される
+// voiceIsolation) をどうしたか。両方とも同じ値のはず
+async function lastMicNoiseSuppression(page: Page): Promise<unknown> {
+  return page.evaluate(() => {
+    const mic = (window as unknown as { __mic: { noiseSuppression?: unknown; voiceIsolation?: unknown }[] }).__mic.at(-1);
+    return mic?.noiseSuppression === mic?.voiceIsolation ? mic?.noiseSuppression : 'mixed';
+  });
+}
+
+test('call: the microphone goes through RNNoise by default, and back to the browser noise suppression when turned off', async ({ browser }) => {
+  const ROOM_NAME = `noise-${Date.now().toString(36)}`;
+  const erinApi = await mxLogin('erin');
+  const frankApi = await mxLogin('frank');
+  const room = await mx('/_matrix/client/v3/createRoom', { token: erinApi, body: {
+    name: ROOM_NAME, preset: 'private_chat', invite: ['@frank:matrix.test'],
+    power_level_content_override: { events: { 'org.matrix.msc3401.call.member': 0 } },
+  } });
+  expect(room.status).toBe(200);
+  const roomId = room.json.room_id as string;
+  expect((await mx(`/_matrix/client/v3/join/${encodeURIComponent(roomId)}`, { token: frankApi, body: {} })).status).toBe(200);
+
+  const e = await openMatrixTab(browser);
+  const f = await openMatrixTab(browser);
+  await loginMatrix(e.page, 'erin');
+  await loginMatrix(f.page, 'frank');
+  for (const t of [e, f]) await t.page.getByRole('button', { name: new RegExp(ROOM_NAME) }).click({ timeout: 30_000 });
+  await recordMicConstraints(e.page);
+  // RNNoise の WASM は、通話でノイズ除去をかけるときに初めて取りに行く
+  const wasm: string[] = [];
+  e.page.on('request', r => {
+    if (/\.wasm$/.test(new URL(r.url()).pathname)) wasm.push(new URL(r.url()).pathname);
+  });
+  await e.page.getByRole('button', { name: '通話を始める' }).click({ timeout: 30_000 });
+  await expect(f.page.getByText('通話に1人が参加しています')).toBeVisible({ timeout: 30_000 });
+  await f.page.getByRole('button', { name: '通話に参加する' }).click();
+
+  // 既定はオン。RNNoise を通した erin の声が frank に届く。ブラウザ標準のノイズ除去は切って開く
+  const mode = e.page.getByTestId('matrix-call-noise');
+  await expect(mode).toHaveAttribute('data-mode', 'rnnoise', { timeout: 30_000 });
+  expect(await lastMicNoiseSuppression(e.page)).toBe(false);
+  expect(wasm.length).toBe(1);
+  await expectHearing(f.page, 1);
+
+  // オフにすると、ブラウザ標準のノイズ除去で開き直す。声は届き続ける
+  const sw = e.page.getByTestId('matrix-call-noise-switch').getByText('マイクのノイズ除去(RNNoise)');
+  await sw.click();
+  await expect(mode).toHaveAttribute('data-mode', 'browser', { timeout: 30_000 });
+  expect(await lastMicNoiseSuppression(e.page)).toBe(true);
+  await expectHearing(f.page, 1);
+
+  // オフはこの端末に残る。開き直しても、オフのまま
+  await e.page.getByRole('button', { name: '退出する' }).click();
+  await e.page.reload({ waitUntil: 'domcontentloaded' });
+  await e.page.getByTestId('user-setup-dialog').waitFor({ timeout: 5000 }).catch(() => {});
+  await dismissDialogs(e.page);
+  await e.page.getByRole('button', { name: new RegExp(ROOM_NAME) }).click({ timeout: 60_000 });
+  await recordMicConstraints(e.page);
+  await e.page.getByRole('button', { name: '通話に参加する' }).click({ timeout: 30_000 });
+  await expect(mode).toHaveAttribute('data-mode', 'browser', { timeout: 30_000 });
+  expect(await lastMicNoiseSuppression(e.page)).toBe(true);
+
+  // オンに切り替えている途中 (WASM を待っている間) に退出しても、マイクを開いたまま残さない
+  await e.page.route(/\.wasm$/, async r => {
+    await new Promise(res => setTimeout(res, 5000));
+    return r.fallback();
+  });
+  const wasmAsked = e.page.waitForRequest(r => new URL(r.url()).pathname.endsWith('.wasm'));
+  await sw.click();
+  await wasmAsked;
+  await e.page.getByRole('button', { name: '退出する' }).click();
+  await e.page.waitForTimeout(8000);
+  expect(await liveMicTracks(e.page)).toBe(0);
+  await e.page.unroute(/\.wasm$/);
+
+  // オンは残っているので、入り直すと RNNoise を通す
+  await e.page.getByRole('button', { name: '通話に参加する' }).click({ timeout: 30_000 });
+  await expect(mode).toHaveAttribute('data-mode', 'rnnoise', { timeout: 30_000 });
+  expect(await lastMicNoiseSuppression(e.page)).toBe(false);
+  await expectHearing(f.page, 1);
 
   for (const t of [e, f]) await t.page.getByRole('button', { name: '退出する' }).click();
   for (const t of [e, f]) {

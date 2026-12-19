@@ -10,7 +10,8 @@
 
 import { markRaw, reactive } from 'vue';
 import type { MatrixClient, Room } from 'matrix-js-sdk';
-import type { ActiveCall } from './call.js';
+import type { ActiveCall, NoiseMode } from './call.js';
+import { loadNoiseSuppression, saveNoiseSuppression } from './session.js';
 import type { CallTransport } from './rtc.js';
 
 export const callState = reactive({
@@ -27,6 +28,12 @@ export const callState = reactive({
 	delayedLeave: null as boolean | null,
 	/** Whether the Matrix page is open in this tab. */
 	pageOpen: false,
+	/** Whether the user wants RNNoise on the microphone (kept per device, #4496). */
+	noiseSuppression: loadNoiseSuppression(),
+	/** What cleans up the microphone in the current call, or null. */
+	noiseMode: null as NoiseMode | null,
+	/** Whether noise suppression is being switched in the current call. */
+	noiseSwitching: false,
 });
 
 // 参加の途中で抜けるよう頼まれた (ログアウトなど)。参加が済んだら、すぐに抜ける
@@ -69,6 +76,7 @@ function reset(): void {
 	callState.ownKeyIndex = null;
 	callState.probablyLeft = false;
 	callState.delayedLeave = null;
+	callState.noiseMode = null;
 }
 
 function ended(): void {
@@ -112,13 +120,17 @@ async function join(client: MatrixClient, room: Room, transport: CallTransport):
 			onDelayedLeave: v => {
 				callState.delayedLeave = v;
 			},
+			onNoiseMode: mode => {
+				callState.noiseMode = mode;
+			},
 			onDisconnected: reason => {
 				void leaveCall().then(() => {
 					callState.error = reason;
 				});
 			},
-		});
+		}, { noiseSuppression: callState.noiseSuppression });
 		if (cancelJoin) {
+			callState.noiseMode = null;
 			await call.leave().catch(() => {});
 			failed = true;
 			return;
@@ -155,5 +167,24 @@ export async function leaveCall(): Promise<void> {
 	} finally {
 		callState.busy = false;
 		ended();
+	}
+}
+
+/**
+ * Turns RNNoise on or off for this device, and in the current call if any.
+ * RNNoise を使えないブラウザでは、通話の中ではブラウザ標準のノイズ除去に戻る。
+ */
+export async function setNoiseSuppression(on: boolean): Promise<void> {
+	callState.noiseSuppression = on;
+	saveNoiseSuppression(on);
+	const call = callState.call;
+	if (call == null) return;
+	callState.noiseSwitching = true;
+	try {
+		await call.setNoiseSuppression(on);
+	} catch (err) {
+		callState.error = `ノイズ除去を切り替えられませんでした: ${message(err)}`;
+	} finally {
+		callState.noiseSwitching = false;
 	}
 }

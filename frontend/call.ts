@@ -16,7 +16,7 @@
 // homeserver の SFU で話すため。
 
 import { BaseKeyProvider, Room as LiveKitRoom, RoomEvent as LiveKitEvent, Track, isE2EESupported } from 'livekit-client';
-import type { RemoteTrack } from 'livekit-client';
+import type { AudioCaptureOptions, LocalAudioTrack, RemoteTrack } from 'livekit-client';
 import E2EEWorker from 'livekit-client/e2ee-worker?worker';
 import { MatrixRTCSessionEvent, MembershipManagerEvent, Status } from 'matrix-js-sdk/lib/matrixrtc/index.js';
 import type { CallMembershipIdentityParts } from 'matrix-js-sdk/lib/matrixrtc/EncryptionManager.js';
@@ -26,12 +26,17 @@ import { advertisedServicesFor } from './rtc.js';
 import { authKey, chooseAuth, getSfuToken, mayShareOpenId, pickTransport, retryDelay, serverOf, tokenTarget } from './sfu.js';
 import type { CallTransport, SfuAuth } from './sfu.js';
 
+/** How the microphone is cleaned up: RNNoise, or the browser's own noise suppression. */
+export type NoiseMode = 'rnnoise' | 'browser';
+
 /** A call this device has joined. */
 export type ActiveCall = {
 	/** Whether the media is end-to-end encrypted with per-participant keys. */
 	readonly encrypted: boolean;
 	/** Leaves the call: the MatrixRTC membership and the SFU. */
 	leave(): Promise<void>;
+	/** Turns RNNoise on or off, and tells what is in use afterwards. */
+	setNoiseSuppression(on: boolean): Promise<NoiseMode>;
 };
 
 export type CallCallbacks = {
@@ -53,7 +58,27 @@ export type CallCallbacks = {
 	 * when we stop renewing it, e.g. after the browser crashed.
 	 */
 	onDelayedLeave?(available: boolean): void;
+	/** What cleans up our microphone now (#4496). */
+	onNoiseMode?(mode: NoiseMode): void;
 };
+
+// マイクの取り方。RNNoise を使うときは、ブラウザ標準のノイズ除去を切る (二重にかけると
+// 声が崩れる)。LiveKit は既定で voiceIsolation を足し、対応するブラウザではそれが
+// noiseSuppression より優先されるので、それも切る。エコー除去と音量の自動調整は残す
+function micOptions(rnnoise: boolean): AudioCaptureOptions {
+	return { echoCancellation: true, autoGainControl: true, noiseSuppression: !rnnoise, voiceIsolation: !rnnoise };
+}
+
+function rnnoiseSupported(): boolean {
+	return typeof AudioWorkletNode !== 'undefined' && typeof WebAssembly === 'object';
+}
+
+// 通話を抜けた (抜けている途中) ので、ノイズ除去の切り替えをやめる
+class LeftCallError extends Error {
+	constructor() {
+		super('通話を抜けたため、マイクの設定を中断しました');
+	}
+}
 
 // compatibility モードの参加の印 (state event)
 const CALL_MEMBER_EVENT = 'org.matrix.msc3401.call.member';
@@ -153,7 +178,7 @@ class MatrixKeyProvider {
  * **メディアを暗号化するのは、暗号化したルームだけ。** Element Call と Element X も
  * ルームが暗号化されているかで決めるので、そろえないと互いの声を復号できない。
  */
-export async function joinCall(client: MatrixClient, room: Room, transport: CallTransport, audioHost: HTMLElement, callbacks: CallCallbacks): Promise<ActiveCall> {
+export async function joinCall(client: MatrixClient, room: Room, transport: CallTransport, audioHost: HTMLElement, callbacks: CallCallbacks, options: { noiseSuppression: boolean } = { noiseSuppression: false }): Promise<ActiveCall> {
 	const session = client.matrixRTC.getRoomSession(room);
 	const userId = client.getSafeUserId();
 	const deviceId = client.getDeviceId();
@@ -497,13 +522,112 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 		callbacks.onDisconnected('homeserverに通話の参加を知らせられなくなったため、通話を終えました');
 	};
 
+	let noiseMode: NoiseMode = 'browser';
+	const micTrack = (): LocalAudioTrack | undefined => lk.localParticipant.getTrackPublication(Track.Source.Microphone)?.audioTrack;
+	// 切り替えが重ならないよう、順に行う
+	let noiseChange: Promise<unknown> = Promise.resolve();
+	const setNoiseMode = (mode: NoiseMode): void => {
+		noiseMode = mode;
+		if (!leaving) callbacks.onNoiseMode?.(mode);
+	};
+	// RNNoise をかけるか外す。かけられなければ (AudioWorklet や WASM が使えない、読み込めない)、
+	// ブラウザ標準のノイズ除去に戻す。`reopen` は、マイクを今の設定と逆の形で開いているか。
+	// **通話を抜けたら、マイクを開き直さない。** 抜けた後に開き直すと、誰も止めないまま
+	// マイクをつかみ続ける。マイクを開き直せなかったときは、RNNoise のせいにせず投げる
+	const applyNoiseSuppression = async (on: boolean, reopen: boolean): Promise<NoiseMode> => {
+		const track = micTrack();
+		if (track == null) return 'browser';
+		const stillHere = (): void => {
+			if (leaving) throw new LeftCallError();
+		};
+		const reopenMic = async (rnnoise: boolean): Promise<void> => {
+			stillHere();
+			await track.restartTrack(micOptions(rnnoise));
+			if (leaving) {
+				track.stop();
+				throw new LeftCallError();
+			}
+		};
+		// RNNoise を使えないブラウザでは、マイクは標準のノイズ除去で開いたままにする
+		// (切って開き直しても、すぐ開き直すことになる)
+		if (on && !rnnoiseSupported()) {
+			on = false;
+			reopen = false;
+		}
+		if (on) {
+			if (reopen) await reopenMic(true);
+			try {
+				if (!rnnoiseSupported()) throw new Error('AudioWorklet か WebAssembly が使えません');
+				const { RnnoiseProcessor } = await import('./noiseSuppression.js');
+				stillHere();
+				if (track.getProcessor()?.name !== 'rnnoise') await track.setProcessor(new RnnoiseProcessor(onRnnoiseFailed));
+				stillHere();
+				return 'rnnoise';
+			} catch (err) {
+				if (leaving) throw new LeftCallError();
+				console.warn('[matrix] RNNoise is not available; using the browser noise suppression', err);
+				reopen = true;
+			}
+		}
+		stillHere();
+		if (track.getProcessor() != null) {
+			// 開き直すなら、外すときの失敗 (止まったトラックへの制約の適用など) は構わない。
+			// ここで止まると、開き直さないまま無音が残る
+			const stopping = track.stopProcessor();
+			await (reopen ? stopping.catch((err: unknown) => console.warn('[matrix] could not detach RNNoise', err)) : stopping);
+		}
+		if (reopen) await reopenMic(false);
+		return 'browser';
+	};
+	const changeNoiseSuppression = (on: boolean): Promise<NoiseMode> => {
+		const next = noiseChange.then(async () => {
+			if (leaving || (on ? 'rnnoise' : 'browser') === noiseMode) return noiseMode;
+			try {
+				setNoiseMode(await applyNoiseSuppression(on, true));
+			} catch (err) {
+				if (err instanceof LeftCallError) return noiseMode;
+				// マイクを開き直せなかった。今の実際の状態を出し、理由を伝える
+				setNoiseMode(micTrack()?.getProcessor()?.name === 'rnnoise' ? 'rnnoise' : 'browser');
+				throw new Error(`マイクを開き直せませんでした: ${err instanceof Error ? err.message : String(err)}`);
+			}
+			return noiseMode;
+		});
+		noiseChange = next.catch(() => {});
+		return next;
+	};
+
+	// 通話の途中で RNNoise の処理が投げた (worklet の processorerror、マイクの開き直しのときの
+	// 失敗)。無音を送り続けないよう、ブラウザ標準のノイズ除去に戻す。noiseMode ではなく、
+	// 実際に RNNoise が付いているかで決める (参加の適用の途中でも戻す)
+	function onRnnoiseFailed(): void {
+		console.warn('[matrix] RNNoise stopped working; using the browser noise suppression');
+		const next = noiseChange.then(async () => {
+			if (leaving || micTrack()?.getProcessor()?.name !== 'rnnoise') return;
+			try {
+				setNoiseMode(await applyNoiseSuppression(false, true));
+			} catch (err) {
+				if (err instanceof LeftCallError) return;
+				setNoiseMode('browser');
+				console.warn('[matrix] could not reopen the microphone', err);
+			}
+		});
+		noiseChange = next.catch(() => {});
+	}
+
 	// つなぐ途中でページを離れても、SFU から抜ける
 	window.addEventListener('pagehide', onPageHide);
 	try {
 		// 鍵が届くまでは送らない (LiveKit は鍵の無いフレームを捨てる)
 		if (keyProvider != null) await lk.setE2EEEnabled(true);
 		await lk.connect(publisherToken.url, publisherToken.jwt);
-		await lk.localParticipant.setMicrophoneEnabled(true);
+		// RNNoise を使えないブラウザでは、最初からブラウザ標準のノイズ除去で開く (開き直さない)
+		const wantRnnoise = options.noiseSuppression && rnnoiseSupported();
+		await lk.localParticipant.setMicrophoneEnabled(true, micOptions(wantRnnoise));
+		// 参加のときの適用も、切り替えと同じ鎖に乗せる。乗せないと、適用の途中で RNNoise が
+		// 壊れたときの戻しが、適用より先に走って何もしない
+		const first = applyNoiseSuppression(wantRnnoise, false);
+		noiseChange = first.catch(() => {});
+		setNoiseMode(await first);
 	} catch (err) {
 		// 自分で切るので、切断の知らせは出さない。出すと、本当の理由 (マイクを拒否された
 		// など) が「接続が切れました」に差し替わる
@@ -528,6 +652,7 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 
 	return {
 		encrypted,
+		setNoiseSuppression: changeNoiseSuppression,
 		// **SFU を先に切る。** 印を消すのを待つと、homeserver が遅いあいだマイクが流れ続ける
 		async leave() {
 			if (leaving) return;

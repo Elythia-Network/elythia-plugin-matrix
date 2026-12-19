@@ -7,7 +7,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { clearSession, loadSession, parseSession, saveSession, savePending, savePendingSso, SSO_PENDING_TTL_MS, takePending, takePendingSso } from './session.ts';
+import { clearSession, loadNoiseSuppression, loadSession, parseSession, saveNoiseSuppression, saveSession, savePending, savePendingSso, SSO_PENDING_TTL_MS, takePending, takePendingSso } from './session.ts';
 
 function memory(): Storage {
 	const m = new Map<string, string>();
@@ -89,4 +89,17 @@ test('takePendingSso does not accept a login that was started too long ago', () 
 	assert.equal(takePendingSso(kv, t0 - 1), null, 'not from the future');
 	savePendingSso({ state: 's', homeserverUrl: 'https://matrix.example' } as never, kv);
 	assert.equal(takePendingSso(kv, t0), null, 'without the time');
+});
+
+test('noise suppression is on unless this device turned it off', () => {
+	const kv = memory();
+	assert.equal(loadNoiseSuppression(kv), true, 'on by default');
+	saveNoiseSuppression(false, kv);
+	assert.equal(loadNoiseSuppression(kv), false);
+	saveNoiseSuppression(true, kv);
+	assert.equal(loadNoiseSuppression(kv), true);
+	assert.equal(loadNoiseSuppression(null), true, 'no storage');
+	const broken = { getItem: () => { throw new Error('denied'); }, setItem: () => { throw new Error('denied'); }, removeItem: () => {} };
+	assert.equal(loadNoiseSuppression(broken), true);
+	assert.doesNotThrow(() => saveNoiseSuppression(false, broken));
 });
