@@ -1171,3 +1171,45 @@ test('login: a slow answer for the recommended homeserver does not lock the form
   expect(e.problems, 'no CSP violations or uncaught errors').toEqual([]);
   await e.ctx.close();
 });
+
+// --- 勧める homeserver をコントロールパネルから変える (elythia-plugin-matrix#14)
+
+// ページを開き直すと、Elythia の初回の案内がまた出る。閉じてから操作する
+async function openPage(page: Page, url: string) {
+  await page.goto(url, { waitUntil: 'domcontentloaded' });
+  await page.getByTestId('user-setup-dialog').waitFor({ timeout: 5000 }).catch(() => {});
+  await dismissDialogs(page);
+}
+
+test('login: the homeserver saved in the control panel is used without a restart, and resetting goes back to the config file', async ({ browser }) => {
+  const e = await openMatrixTab(browser);
+  try {
+  await openPage(e.page, `${ELYTHIA}/admin/plugin/matrix`);
+  const field = e.page.getByTestId('matrix-admin-homeserver').locator('input');
+  // 保存していなければ、設定ファイル (e2e/default.yml) の値を出す
+  await expect(field).toHaveValue('matrix.test', { timeout: 30_000 });
+  await expect(e.page.getByTestId('matrix-admin-homeserver-source')).toContainText('設定ファイル');
+  await field.fill('https://matrix.test');
+  await e.page.getByRole('button', { name: '保存する' }).click();
+  await expect(e.page.getByTestId('matrix-admin-homeserver-source')).toContainText('この画面で保存した値', { timeout: 10_000 });
+
+  // 再起動せずに、ログインの画面に入る
+  await openPage(e.page, `${ELYTHIA}/plugin/matrix`);
+  await expect(e.page.getByPlaceholder('matrix.org')).toHaveValue('https://matrix.test', { timeout: 30_000 });
+  await expect(e.page.getByText('https://matrix.test', { exact: true })).toBeVisible({ timeout: 20_000 });
+
+  // 設定ファイルの値に戻す
+  await openPage(e.page, `${ELYTHIA}/admin/plugin/matrix`);
+  await e.page.getByRole('button', { name: '設定ファイルの値に戻す' }).click({ timeout: 30_000 });
+  await expect(e.page.getByTestId('matrix-admin-homeserver-source')).toContainText('設定ファイル', { timeout: 10_000 });
+  await openPage(e.page, `${ELYTHIA}/plugin/matrix`);
+  await expect(e.page.getByPlaceholder('matrix.org')).toHaveValue('matrix.test', { timeout: 30_000 });
+  expect(e.problems, 'no CSP violations or uncaught errors').toEqual([]);
+  } finally {
+    // 途中で落ちても、保存した値を後のテストに残さない
+    await openPage(e.page, `${ELYTHIA}/admin/plugin/matrix`).catch(() => {});
+    const reset = e.page.getByRole('button', { name: '設定ファイルの値に戻す' });
+    if (await reset.isVisible({ timeout: 10_000 }).catch(() => false)) await reset.click();
+    await e.ctx.close();
+  }
+});
