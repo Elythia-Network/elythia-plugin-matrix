@@ -116,3 +116,41 @@ export function takePending(kv: KV | null = storage('session')): PendingOAuth | 
 		return null;
 	}
 }
+
+/** A legacy SSO login (`m.login.sso`) on its way to the homeserver's login page. */
+export type PendingSso = {
+	/** Sent in the redirect URL, and compared when it comes back. */
+	state: string;
+	homeserverUrl: string;
+	/** When the login started (ms since the epoch). */
+	createdAt: number;
+};
+
+const SSO_PENDING_KEY = 'elythia-plugin-matrix:sso-pending';
+/** A pending SSO login older than this is not accepted. */
+export const SSO_PENDING_TTL_MS = 10 * 60 * 1000;
+
+export function savePendingSso(p: PendingSso, kv: KV | null = storage('session')): void {
+	if (kv == null) throw new Error('このブラウザでは、ログインの途中の状態を保存できません');
+	kv.setItem(SSO_PENDING_KEY, JSON.stringify(p));
+}
+
+/**
+ * Takes the pending SSO login out of storage, once. **このブラウザで始めたログインの
+ * 戻りだけを受ける。** 受けないと、ほかの人が作った loginToken 付きのリンクを踏ませる
+ * だけで、その人のアカウントにログインさせられる。
+ */
+export function takePendingSso(kv: KV | null = storage('session'), now = Date.now()): PendingSso | null {
+	try {
+		const raw = kv?.getItem(SSO_PENDING_KEY) ?? null;
+		kv?.removeItem(SSO_PENDING_KEY);
+		if (raw == null) return null;
+		const o = JSON.parse(raw) as Record<string, unknown>;
+		if (!isString(o.state) || !isString(o.homeserverUrl) || typeof o.createdAt !== 'number') return null;
+		// 途中でやめたログインの state を、後から使わせない (state は homeserver と IdP にも見える)
+		if (!(now - o.createdAt >= 0 && now - o.createdAt < SSO_PENDING_TTL_MS)) return null;
+		return { state: o.state, homeserverUrl: o.homeserverUrl, createdAt: o.createdAt };
+	} catch {
+		return null;
+	}
+}

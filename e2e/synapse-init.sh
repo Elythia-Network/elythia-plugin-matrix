@@ -23,4 +23,7 @@ matrix_rtc:
     - {type: m.livekit, url: "wss://livekit.test"}
   advertise_msc4195_stable: true
 max_event_delay_duration: 24h
+# 旧来の SSO のログイン (elythia-plugin-matrix#8) を試すために、ログイン済みのセッションから
+# loginToken を作れるようにする (SSO の画面の代わり)
+login_via_existing_session: {enabled: true, require_ui_auth: false, token_timeout: 5m}
 YAML

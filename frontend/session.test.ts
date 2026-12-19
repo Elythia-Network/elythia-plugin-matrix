@@ -7,7 +7,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { clearSession, loadSession, parseSession, saveSession, savePending, takePending } from './session.ts';
+import { clearSession, loadSession, parseSession, saveSession, savePending, savePendingSso, SSO_PENDING_TTL_MS, takePending, takePendingSso } from './session.ts';
 
 function memory(): Storage {
 	const m = new Map<string, string>();
@@ -58,4 +58,35 @@ test('takePending returns the pending login once', () => {
 	savePending({ ...pending, codeVerifier: '' }, kv);
 	assert.equal(takePending(kv), null);
 	assert.equal(takePending(kv), null, 'the broken one is removed too');
+});
+
+test('takePendingSso returns the pending SSO login once, and only a whole one', () => {
+	const kv = memory();
+	const pending = { state: 's', homeserverUrl: 'https://matrix.example', createdAt: Date.now() };
+	savePendingSso(pending, kv);
+	assert.deepEqual(takePendingSso(kv), pending);
+	assert.equal(takePendingSso(kv), null, 'used once');
+	savePendingSso({ ...pending, state: '' }, kv);
+	assert.equal(takePendingSso(kv), null);
+	assert.equal(takePendingSso(kv), null, 'the broken one is removed too');
+	// OAuth の途中の状態とは別のもの
+	savePending({ state: 'o', homeserverUrl: 'https://matrix.example', clientId: 'c', deviceId: 'D', codeVerifier: 'v', redirectUri: 'r', metadata: {} }, kv);
+	assert.equal(takePendingSso(kv), null);
+	assert.throws(() => savePendingSso(pending, null));
+	assert.equal(takePendingSso(null), null);
+});
+
+test('takePendingSso does not accept a login that was started too long ago', () => {
+	const kv = memory();
+	const t0 = 1_000_000_000_000;
+	const pending = { state: 's', homeserverUrl: 'https://matrix.example', createdAt: t0 };
+	savePendingSso(pending, kv);
+	assert.deepEqual(takePendingSso(kv, t0 + SSO_PENDING_TTL_MS - 1), pending);
+	savePendingSso(pending, kv);
+	assert.equal(takePendingSso(kv, t0 + SSO_PENDING_TTL_MS), null);
+	assert.equal(takePendingSso(kv, t0), null, 'the stale one is removed too');
+	savePendingSso(pending, kv);
+	assert.equal(takePendingSso(kv, t0 - 1), null, 'not from the future');
+	savePendingSso({ state: 's', homeserverUrl: 'https://matrix.example' } as never, kv);
+	assert.equal(takePendingSso(kv, t0), null, 'without the time');
 });

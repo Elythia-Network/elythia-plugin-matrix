@@ -23,7 +23,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 <script lang="ts" setup>
 import { onMounted, ref } from 'vue';
 import { MkButton, MkLoading, PageWithHeader, definePage } from '@/plugin-api.js';
-import { completeOAuthLogin, parseCallback } from './auth.js';
+import { completeOAuthLogin, completeSsoLogin, isSsoCallback, parseCallback } from './auth.js';
 import { saveSession } from './session.js';
 import { deleteLocalStores } from './stores.js';
 
@@ -36,11 +36,12 @@ function back(): void {
 }
 
 onMounted(async () => {
-	// code は 1 回しか使えない。URL に残すと、履歴や再読み込みから漏れる
-	const params = parseCallback(window.location.href);
+	// code と loginToken は 1 回しか使えない。URL に残すと、履歴や再読み込みから漏れる
+	const href = window.location.href;
 	window.history.replaceState(null, '', window.location.pathname);
 	try {
-		const session = await completeOAuthLogin(params);
+		// 旧来の SSO は loginToken を query で返す。OAuth は fragment で code を返す
+		const session = isSsoCallback(href) ? await completeSsoLogin(href) : await completeOAuthLogin(parseCallback(href));
 		// 前のログインの保存 (別の端末の鍵) が残っていると、暗号を始められない
 		await deleteLocalStores(session.userId);
 		saveSession(session);

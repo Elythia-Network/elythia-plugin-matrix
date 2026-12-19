@@ -17,10 +17,16 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 	<template v-if="methods != null && baseUrl != null">
 		<div :class="$style.note">{{ baseUrl }}</div>
+		<!-- OAuth とパスワードの両方があれば、両方を出す (#8) -->
 		<div v-if="methods.oauth != null" class="_buttons">
 			<MkButton primary :disabled="busy" @click="oauth">{{ hostOf(baseUrl) }}でログインする</MkButton>
 		</div>
-		<form v-else-if="methods.password" class="_gaps_s" @submit.prevent="password">
+		<div v-if="methods.sso != null" class="_buttons" data-testid="matrix-login-sso">
+			<MkButton v-if="methods.sso.length === 0" primary :disabled="busy" @click="sso(null)">{{ hostOf(baseUrl) }}でログインする</MkButton>
+			<MkButton v-for="idp in methods.sso" :key="idp.id" :disabled="busy" @click="sso(idp.id)">{{ idp.name }}でログインする</MkButton>
+		</div>
+		<div v-if="methods.password && (methods.oauth != null || methods.sso != null)" :class="$style.note">または、パスワードでログインする</div>
+		<form v-if="methods.password" class="_gaps_s" @submit.prevent="password">
 			<MkInput v-model="user" type="text" autocomplete="username" :disabled="busy">
 				<template #label>ユーザー名</template>
 			</MkInput>
@@ -31,7 +37,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 				<MkButton primary type="submit" :disabled="busy || user === '' || pass === ''">ログインする</MkButton>
 			</div>
 		</form>
-		<div v-else :class="$style.error">このhomeserverは、使えるログインの方法を提供していません。</div>
+		<div v-if="methods.oauth == null && methods.sso == null && !methods.password" :class="$style.error">このhomeserverは、使えるログインの方法を提供していません。</div>
 	</template>
 
 	<div v-if="error !== ''" :class="$style.error">{{ error }}</div>
@@ -39,10 +45,11 @@ SPDX-License-Identifier: AGPL-3.0-only
 </template>
 
 <script lang="ts" setup>
-import { ref } from 'vue';
+import { onMounted, onUnmounted, ref } from 'vue';
 import { MkButton, MkInput } from '@/plugin-api.js';
-import { discoverHomeserver, getLoginMethods, passwordLogin, startOAuthLogin } from './auth.js';
+import { discoverHomeserver, getLoginMethods, passwordLogin, startOAuthLogin, startSsoLogin } from './auth.js';
 import type { LoginMethods } from './auth.js';
+import { takePendingSso } from './session.js';
 import type { MatrixSession } from './session.js';
 
 const emit = defineEmits<{
@@ -56,6 +63,23 @@ const user = ref('');
 const pass = ref('');
 const busy = ref(false);
 const error = ref('');
+
+// ログインの画面に戻ってきたら、途中でやめた SSO のログインは捨てる。戻るボタンで
+// bfcache から戻ったときは、移動の前の busy のままなので、操作できるように戻す
+function onPageShow(ev: PageTransitionEvent): void {
+	if (!ev.persisted) return;
+	takePendingSso();
+	busy.value = false;
+}
+
+onMounted(() => {
+	takePendingSso();
+	window.addEventListener('pageshow', onPageShow);
+});
+
+onUnmounted(() => {
+	window.removeEventListener('pageshow', onPageShow);
+});
 
 function message(err: unknown): string {
 	return err instanceof Error ? err.message : String(err);
@@ -92,6 +116,13 @@ function oauth(): Promise<void> {
 	return run(async () => {
 		if (baseUrl.value == null || methods.value?.oauth == null) return;
 		await startOAuthLogin(baseUrl.value, methods.value.oauth);
+	});
+}
+
+function sso(idp: string | null): Promise<void> {
+	return run(async () => {
+		if (baseUrl.value == null) return;
+		await startSsoLogin(baseUrl.value, idp, methods.value?.ssoType);
 	});
 }
 
