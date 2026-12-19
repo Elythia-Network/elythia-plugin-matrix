@@ -925,3 +925,90 @@ test('call: our OpenID token goes only to JWT services that the member\'s homese
     await t.ctx.close();
   }
 });
+
+// --- ログインの方法 (elythia-plugin-matrix#8)
+
+test('login: OAuth and password are offered side by side when the homeserver has both', async ({ browser }) => {
+  const e = await openMatrixTab(browser);
+  // Synapse に OAuth (MAS) があるように見せる。中身は使わない (パスワードでログインする)
+  await e.page.route('**/_matrix/client/v1/auth_metadata', r => r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
+    issuer: 'https://auth.matrix.test/', authorization_endpoint: 'https://auth.matrix.test/authorize', token_endpoint: 'https://auth.matrix.test/token',
+    revocation_endpoint: 'https://auth.matrix.test/revoke', registration_endpoint: 'https://auth.matrix.test/register',
+    response_modes_supported: ['query', 'fragment'], response_types_supported: ['code'],
+    grant_types_supported: ['authorization_code', 'refresh_token'], code_challenge_methods_supported: ['S256'],
+  }) }));
+  // MAS の homeserver と同じく、古いクライアントのための SSO も出している
+  await e.page.route('**/_matrix/client/v3/login', r => r.request().method() === 'GET'
+    ? r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ flows: [
+      { type: 'm.login.password' }, { type: 'm.login.sso', identity_providers: [{ id: 'test-idp', name: 'Test IdP' }] }, { type: 'm.login.token' },
+    ] }) })
+    : r.fallback());
+  await e.page.getByPlaceholder('matrix.org').fill('@erin:matrix.test');
+  await e.page.getByRole('button', { name: '次へ' }).click();
+  await expect(e.page.getByRole('button', { name: 'matrix.testでログインする' })).toBeVisible({ timeout: 20_000 });
+  // パスワードの欄も最初から出ていて、そのまま入れる。SSO のボタンは出さない (OAuth と同じ画面に行くため)
+  await expect(e.page.getByTestId('matrix-login-sso')).toHaveCount(0);
+  await e.page.locator('input[autocomplete="username"]').fill('erin');
+  await e.page.locator('input[autocomplete="current-password"]').fill(PW);
+  await e.page.getByRole('button', { name: 'ログインする', exact: true }).click();
+  await expect(e.page.getByText('@erin:matrix.test')).toBeVisible({ timeout: 60_000 });
+  expect(e.problems, 'no CSP violations or uncaught errors').toEqual([]);
+  await e.ctx.close();
+});
+
+test('login: legacy SSO comes back with a loginToken, and only to the login this browser started', async ({ browser }) => {
+  // SSO の画面の代わりに、ログイン済みのセッションから loginToken を作る (Synapse の
+  // login_via_existing_session)。Synapse は利用者ごとに 1 分に 1 回しか作らせないので、
+  // 受け付けないことを確かめる分は、ほかの利用者で作る
+  const loginToken = async (user: string) => {
+    const res = await mx('/_matrix/client/v1/login/get_token', { token: await mxLogin(user), body: {} });
+    expect(res.status).toBe(200);
+    return res.json.login_token as string;
+  };
+  // homeserver がパスワードを持たず、旧来の SSO (IdP が 1 つ) だけを持つように見せる
+  const ssoOnly = async (page: Page, user: string, rewriteState?: string) => {
+    await page.route('**/_matrix/client/v3/login', r => r.request().method() === 'GET'
+      ? r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ flows: [
+        { type: 'm.login.sso', identity_providers: [{ id: 'test-idp', name: 'Test IdP' }] }, { type: 'm.login.token' },
+      ] }) })
+      : r.fallback());
+    const token = await loginToken(user);
+    // IdP の画面は、ログインできたことにして、すぐ戻り先へ loginToken を付けて返す
+    await page.route('**/_matrix/client/v3/login/sso/redirect/**', r => {
+      const back = new URL(new URL(r.request().url()).searchParams.get('redirectUrl')!);
+      if (rewriteState != null) back.searchParams.set('sso_state', rewriteState);
+      back.searchParams.set('loginToken', token);
+      return r.fulfill({ status: 302, headers: { Location: back.href } });
+    });
+  };
+
+  const e = await openMatrixTab(browser);
+  await ssoOnly(e.page, 'erin');
+  await e.page.getByPlaceholder('matrix.org').fill('@erin:matrix.test');
+  await e.page.getByRole('button', { name: '次へ' }).click();
+  await expect(e.page.locator('input[autocomplete="current-password"]')).toHaveCount(0);
+  await e.page.getByRole('button', { name: 'Test IdPでログインする' }).click({ timeout: 20_000 });
+  await expect(e.page.getByText('@erin:matrix.test')).toBeVisible({ timeout: 60_000 });
+  // loginToken は URL に残さない
+  expect(e.page.url()).not.toContain('loginToken');
+  expect(e.problems, 'no CSP violations or uncaught errors').toEqual([]);
+  await e.ctx.close();
+
+  // このブラウザが始めていないログインの戻り (ほかの人が作ったリンク) は受けない
+  const f = await openMatrixTab(browser);
+  await f.page.goto(`${ELYTHIA}/plugin/matrix/callback?sso_state=forged&loginToken=${encodeURIComponent(await loginToken('frank'))}`, { waitUntil: 'domcontentloaded' });
+  await expect(f.page.getByText('ログインの途中の状態がありません')).toBeVisible({ timeout: 30_000 });
+  // 使われなかった loginToken も、URL (履歴) に残さない
+  expect(f.page.url()).not.toContain('loginToken');
+  await f.ctx.close();
+
+  // 始めたログインと state が違う戻りも受けない
+  const g = await openMatrixTab(browser);
+  await ssoOnly(g.page, 'dave', 'another');
+  await g.page.getByPlaceholder('matrix.org').fill('@dave:matrix.test');
+  await g.page.getByRole('button', { name: '次へ' }).click();
+  await g.page.getByRole('button', { name: 'Test IdPでログインする' }).click({ timeout: 20_000 });
+  await expect(g.page.getByText('ログインの応答が、始めたログインと一致しません')).toBeVisible({ timeout: 30_000 });
+  expect(g.page.url()).not.toContain('loginToken');
+  await g.ctx.close();
+});

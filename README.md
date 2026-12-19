@@ -31,7 +31,11 @@ make build
 ## 使い方
 
 1. 「Matrix」を開き、使っているhomeserverのアドレス(`matrix.org`など。`@alice:matrix.org`のようなIDでもよい)を入れる
-2. homeserverがOAuth 2.0に対応していれば、そのhomeserverのログインの画面へ移る。対応していなければ、ユーザー名とパスワードを入れる
+2. homeserverが持つログインの方法が出る。どれか1つを選ぶ
+   - OAuth 2.0(MAS など): そのhomeserverのログインの画面へ移る
+   - パスワード: ユーザー名とパスワードを入れる。OAuthと両方を持つhomeserverでは、両方が出る
+   - 旧来のSSO(`m.login.sso`): homeserverのログインの画面へ移り、戻ってきたトークンでログインする。homeserverがIdPを挙げていれば、IdPごとにボタンが出る(20個まで)。OAuthを持つhomeserverでは出さない(行き先がOAuthと同じ画面になるため)。戻ってきたときは、このブラウザで10分以内に始めたログインかを確かめる
+     - homeserverは、1回だけ使えるトークンを戻り先のURLのqueryに付けて返す(Matrixの仕様)。そのため、このトークンはElythiaのサーバー(とその前段のリバースプロキシ)のアクセスログを通る。トークンはすぐ使われるが、途中で失敗したときは、homeserverが決めた期限まで有効なまま残る
 3. ルームの一覧から選んで、読み書きする
 
 ### 暗号化したルーム(E2EE)
