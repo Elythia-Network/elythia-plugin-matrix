@@ -6,6 +6,7 @@
 import { defineAsyncComponent } from 'vue';
 import { definePlugin } from '@/plugin-api.js';
 import CallBanner from './CallBanner.vue';
+import { initServerConfig } from './serverConfig.js';
 
 // **入口には、ページの登録とナビの項目と、通話中の帯だけを置く。** この入口は、Matrix を
 // 使わない利用者も含めて全員が起動のときに読み込む。SDK と画面は、ページを開いたときに
@@ -28,6 +29,7 @@ export default definePlugin({
 	// 同期は Matrix の画面を開いてから始める。起動のときは、通話中の帯を登録するだけ。
 	// 帯は、通話していなければ何も描かない
 	setup(host) {
+		initServerConfig((endpoint, params) => host.api(endpoint, params));
 		host.slot('app:banner', { component: CallBanner });
 	},
 });

@@ -26,11 +26,25 @@ make build
 # frontendもビルドし直して、Elythiaを再起動する
 ```
 
-設定ファイルに書くものは無い。ナビゲーションの「もっと」に「Matrix」が出る(`/plugin/matrix`)。
+ナビゲーションの「もっと」に「Matrix」が出る(`/plugin/matrix`)。
+
+### 設定
+
+`.config/default.yml`の`plugins.matrix`に書く。どれも省略できる。
+
+```yaml
+plugins:
+  matrix:
+    enabled: true
+    # 利用者に勧めるhomeserver。ログインの画面の欄に入れておき、ログインの方法も探して出す
+    defaultHomeserver: matrix.example
+```
+
+- `defaultHomeserver`: サーバー名(`matrix.example`。ポート付き、IPアドレスも可。国際化ドメインはpunycodeで書く)か、httpsのURL(`https://matrix.example`)。利用者は別のhomeserverに書き換えられる。勧めたhomeserverが応答しなくても、エラーは出さない。形が正しくなければ、APIを受けるElythiaのプロセスの起動が止まる
 
 ## 使い方
 
-1. 「Matrix」を開き、使っているhomeserverのアドレス(`matrix.org`など。`@alice:matrix.org`のようなIDでもよい)を入れる
+1. 「Matrix」を開き、使っているhomeserverのアドレス(`matrix.org`など。`@alice:matrix.org`のようなIDでもよい)を入れる。運営者が`defaultHomeserver`を書いていれば、それが入った状態で開く
 2. homeserverが持つログインの方法が出る。どれか1つを選ぶ
    - OAuth 2.0(MAS など): そのhomeserverのログインの画面へ移る
    - パスワード: ユーザー名とパスワードを入れる。OAuthと両方を持つhomeserverでは、両方が出る
