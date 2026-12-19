@@ -45,11 +45,12 @@ SPDX-License-Identifier: AGPL-3.0-only
 </template>
 
 <script lang="ts" setup>
-import { onMounted, onUnmounted, ref } from 'vue';
+import { onMounted, onUnmounted, ref, watch } from 'vue';
 import { MkButton, MkInput } from '@/plugin-api.js';
 import { discoverHomeserver, getLoginMethods, passwordLogin, startOAuthLogin, startSsoLogin } from './auth.js';
 import type { LoginMethods } from './auth.js';
 import { takePendingSso } from './session.js';
+import { loadDefaultHomeserver, shouldFillDefault } from './serverConfig.js';
 import type { MatrixSession } from './session.js';
 
 const emit = defineEmits<{
@@ -72,10 +73,47 @@ function onPageShow(ev: PageTransitionEvent): void {
 	busy.value = false;
 }
 
-onMounted(() => {
+onMounted(async () => {
 	takePendingSso();
 	window.addEventListener('pageshow', onPageShow);
+	// 運営者が勧める homeserver を入れておき、ログインの方法も探しておく (#7)。
+	// 読み込む間に利用者が何か入れたら、そちらを優先する
+	const d = await loadDefaultHomeserver();
+	if (d == null || !shouldFillDefault({ address: address.value, busy: busy.value, hasMethods: methods.value != null })) return;
+	address.value = d;
+	await autoFind(d);
 });
+
+// 利用者が探すたびに進める。古い探索の結果で、後から始めた探索の結果を上書きしない
+let findSeq = 0;
+// 出ているログインの方法を探したときの欄の値
+let foundFor = '';
+
+// 方法が出た後に欄を書き換えたら、前の homeserver の方法を下げる。残すと、欄とは
+// 別の homeserver へログインしてしまう
+watch(address, v => {
+	if (methods.value != null && v.trim() !== foundFor) {
+		methods.value = null;
+		baseUrl.value = null;
+	}
+});
+
+// 勧めた homeserver を、利用者の操作を止めずに探す。応答が遅い homeserver でも欄を
+// 書き換えられるよう busy を立てず、失敗も出さない (利用者が選んだものではないため)
+async function autoFind(d: string): Promise<void> {
+	const seq = ++findSeq;
+	try {
+		const url = await discoverHomeserver(d);
+		const m = await getLoginMethods(url);
+		if (seq !== findSeq || address.value.trim() !== d) return;
+		baseUrl.value = url;
+		methods.value = m;
+		foundFor = d;
+		error.value = '';
+	} catch (err) {
+		console.warn('[matrix] the recommended homeserver did not answer', err);
+	}
+}
 
 onUnmounted(() => {
 	window.removeEventListener('pageshow', onPageShow);
@@ -102,13 +140,17 @@ async function run(fn: () => Promise<void>): Promise<void> {
 }
 
 function find(): Promise<void> {
+	// 探している間は欄もボタンも止まるので、ここで止めるのは自動の探索の結果だけ
+	findSeq++;
 	return run(async () => {
 		methods.value = null;
 		baseUrl.value = null;
-		const url = await discoverHomeserver(address.value);
+		const input = address.value.trim();
+		const url = await discoverHomeserver(input);
 		const m = await getLoginMethods(url);
 		baseUrl.value = url;
 		methods.value = m;
+		foundFor = input;
 	});
 }
 

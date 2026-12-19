@@ -1012,3 +1012,51 @@ test('login: legacy SSO comes back with a loginToken, and only to the login this
   expect(g.page.url()).not.toContain('loginToken');
   await g.ctx.close();
 });
+
+// --- 運営者が勧める homeserver (elythia-plugin-matrix#7)
+
+test('login: the homeserver in the plugin settings is filled in, and its login methods are already shown', async ({ browser }) => {
+  const e = await openMatrixTab(browser);
+  // 何も入れず、「次へ」も押さずに、パスワードの欄まで出ている
+  await expect(e.page.getByPlaceholder('matrix.org')).toHaveValue('matrix.test');
+  await expect(e.page.getByText('https://matrix.test', { exact: true })).toBeVisible({ timeout: 20_000 });
+  await e.page.locator('input[autocomplete="username"]').fill('erin');
+  await e.page.locator('input[autocomplete="current-password"]').fill(PW);
+  await e.page.getByRole('button', { name: 'ログインする', exact: true }).click();
+  await expect(e.page.getByText('@erin:matrix.test')).toBeVisible({ timeout: 60_000 });
+  expect(e.problems, 'no CSP violations or uncaught errors').toEqual([]);
+  await e.ctx.close();
+});
+
+test('login: a slow answer for the recommended homeserver does not lock the form, nor replace what the user looked up', async ({ browser }) => {
+  const e = await openMatrixTab(browser);
+  // 最初の画面の探索が終わってから、応答を差し替える (数え始めを取り違えない)
+  await expect(e.page.getByText('https://matrix.test', { exact: true })).toBeVisible({ timeout: 20_000 });
+  // 開き直すと、勧めた homeserver をもう一度探す。その /login の応答だけを遅らせ、
+  // SSO しか無いように見せる (後から届いて画面を書き換えれば、パスワードの欄が消える)
+  let logins = 0;
+  await e.page.route('**/_matrix/client/v3/login', async r => {
+    if (r.request().method() !== 'GET') return r.fallback();
+    if (++logins > 1) return r.fallback();
+    await new Promise(res => setTimeout(res, 15_000));
+    return r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ flows: [{ type: 'm.login.sso' }] }) });
+  });
+  await e.page.reload({ waitUntil: 'domcontentloaded' });
+  await expect.poll(() => logins, { timeout: 30_000 }).toBe(1);
+  // 開き直すと、Elythia の初回の案内がまた出る
+  await e.page.getByTestId('user-setup-dialog').waitFor({ timeout: 5000 }).catch(() => {});
+  await dismissDialogs(e.page);
+  // 待っている間も、欄と「次へ」は使える
+  await expect(e.page.getByPlaceholder('matrix.org')).toHaveValue('matrix.test');
+  await e.page.getByRole('button', { name: '次へ' }).click({ timeout: 5000 });
+  await expect(e.page.locator('input[autocomplete="current-password"]')).toBeVisible({ timeout: 5000 });
+  await e.page.waitForTimeout(15_000);
+  await expect(e.page.locator('input[autocomplete="current-password"]')).toBeVisible();
+  await expect(e.page.getByTestId('matrix-login-sso')).toHaveCount(0);
+  // 欄を別の homeserver に書き換えたら、前の homeserver のログインの方法は下げる
+  await e.page.getByPlaceholder('matrix.org').fill('other.example');
+  await expect(e.page.locator('input[autocomplete="current-password"]')).toHaveCount(0);
+  await expect(e.page.getByText('https://matrix.test', { exact: true })).toHaveCount(0);
+  expect(e.problems, 'no CSP violations or uncaught errors').toEqual([]);
+  await e.ctx.close();
+});

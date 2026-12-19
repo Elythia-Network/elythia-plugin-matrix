@@ -10,3 +10,5 @@ frontendContentSecurityPolicy: enforce
 plugins:
   matrix:
     enabled: true
+    # 運営者が勧める homeserver (#7)。ログインの画面に入れておき、方法も探す
+    defaultHomeserver: matrix.test
