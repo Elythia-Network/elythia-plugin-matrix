@@ -11,6 +11,7 @@
 import { markRaw, reactive } from 'vue';
 import type { MatrixClient, Room } from 'matrix-js-sdk';
 import type { ActiveCall, NoiseMode } from './call.js';
+import type { CallParticipant } from './participants.js';
 import { loadNoiseSuppression, saveNoiseSuppression } from './session.js';
 import type { CallTransport } from './rtc.js';
 
@@ -28,12 +29,20 @@ export const callState = reactive({
 	delayedLeave: null as boolean | null,
 	/** Whether the Matrix page is open in this tab. */
 	pageOpen: false,
+	/** How many call screens are open in this tab (#4500). The banner is not shown on them. */
+	callScreens: 0,
 	/** Whether the user wants RNNoise on the microphone (kept per device, #4496). */
 	noiseSuppression: loadNoiseSuppression(),
 	/** What cleans up the microphone in the current call, or null. */
 	noiseMode: null as NoiseMode | null,
 	/** Whether noise suppression is being switched in the current call. */
 	noiseSwitching: false,
+	/** Who is in the current call (#4500). */
+	participants: [] as CallParticipant[],
+	/** Whether our microphone is muted in the current call. */
+	micMuted: false,
+	/** Whether the microphone is being muted or unmuted. */
+	micSwitching: false,
 });
 
 // 参加の途中で抜けるよう頼まれた (ログアウトなど)。参加が済んだら、すぐに抜ける
@@ -77,6 +86,9 @@ function reset(): void {
 	callState.probablyLeft = false;
 	callState.delayedLeave = null;
 	callState.noiseMode = null;
+	callState.participants = [];
+	callState.micMuted = false;
+	callState.micSwitching = false;
 }
 
 function ended(): void {
@@ -123,6 +135,12 @@ async function join(client: MatrixClient, room: Room, transport: CallTransport):
 			onNoiseMode: mode => {
 				callState.noiseMode = mode;
 			},
+			onParticipants: list => {
+				callState.participants = list;
+				// **ボタンの表示は、LiveKit の実際の状態に合わせる。** SFU からの遠隔のミュートや、
+				// マイクが抜けたときの LiveKit のミュートでも変わるため
+				callState.micMuted = list.find(p => p.self)?.muted ?? false;
+			},
 			onDisconnected: reason => {
 				void leaveCall().then(() => {
 					callState.error = reason;
@@ -131,6 +149,7 @@ async function join(client: MatrixClient, room: Room, transport: CallTransport):
 		}, { noiseSuppression: callState.noiseSuppression });
 		if (cancelJoin) {
 			callState.noiseMode = null;
+			callState.participants = [];
 			await call.leave().catch(() => {});
 			failed = true;
 			return;
@@ -187,4 +206,28 @@ export async function setNoiseSuppression(on: boolean): Promise<void> {
 	} finally {
 		callState.noiseSwitching = false;
 	}
+}
+
+/** Mutes or unmutes our microphone in the current call. */
+export async function setMicrophoneMuted(muted: boolean): Promise<void> {
+	const call = callState.call;
+	if (call == null || callState.micSwitching) return;
+	callState.micSwitching = true;
+	try {
+		await call.setMicrophoneMuted(muted);
+		// 待っている間に抜けて、別の通話に入り直していれば、その通話の表示を変えない
+		if (callState.call === call) callState.micMuted = muted;
+	} catch (err) {
+		if (callState.call === call) callState.error = `${muted ? 'マイクを切れませんでした' : 'マイクを戻せませんでした'}: ${message(err)}`;
+	} finally {
+		if (callState.call === call) callState.micSwitching = false;
+	}
+}
+
+/** Describes what cleans up the microphone, for the call panel and the call screen. */
+export function noiseLabel(): string {
+	if (callState.noiseSwitching) return 'ノイズ除去: 切り替えています';
+	if (callState.noiseMode === 'rnnoise') return 'ノイズ除去: RNNoise';
+	if (callState.noiseSuppression && callState.noiseMode === 'browser') return 'ノイズ除去: RNNoiseを使えなかったため、ブラウザ標準のものを使っています';
+	return 'ノイズ除去: ブラウザ標準';
 }

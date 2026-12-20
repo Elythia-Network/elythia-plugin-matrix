@@ -9,11 +9,11 @@ SPDX-License-Identifier: AGPL-3.0-only
 	出さない。**起動のときに全員が読み込むので、SDK を import しない** (callState だけ)。
 -->
 <template>
-<div v-if="callState.call != null && !callState.pageOpen" :class="$style.root" data-testid="matrix-call-banner">
+<div v-if="callState.call != null && !callState.pageOpen && callState.callScreens === 0" :class="$style.root" data-testid="matrix-call-banner">
 	<i class="ti ti-phone-call"></i>
 	<span :class="$style.name">通話中: {{ callState.roomName }}</span>
 	<span v-if="callState.probablyLeft" :class="$style.warn">homeserverとつながらないため、ほかの人からは退出したように見えています</span>
-	<MkA to="/plugin/matrix" :class="$style.open">Matrixを開く</MkA>
+	<MkA to="/plugin/matrix/call" :class="$style.open" data-testid="matrix-call-banner-open">通話の画面を開く</MkA>
 	<MkButton small danger :disabled="callState.busy" @click="leaveCall">退出する</MkButton>
 </div>
 </template>

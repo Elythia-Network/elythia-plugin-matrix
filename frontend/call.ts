@@ -19,9 +19,12 @@ import { BaseKeyProvider, Room as LiveKitRoom, RoomEvent as LiveKitEvent, Track,
 import type { AudioCaptureOptions, LocalAudioTrack, RemoteTrack } from 'livekit-client';
 import E2EEWorker from 'livekit-client/e2ee-worker?worker';
 import { MatrixRTCSessionEvent, MembershipManagerEvent, Status } from 'matrix-js-sdk/lib/matrixrtc/index.js';
+import type { CallMembership } from 'matrix-js-sdk/lib/matrixrtc/index.js';
 import type { CallMembershipIdentityParts } from 'matrix-js-sdk/lib/matrixrtc/EncryptionManager.js';
 import type { MatrixClient, Room } from 'matrix-js-sdk';
 import { isStaleOwnKey, mayPlayRemoteTrack } from './mediaKeys.js';
+import { findByIdentity, listParticipants } from './participants.js';
+import type { CallParticipant, MediaState } from './participants.js';
 import { advertisedServicesFor } from './rtc.js';
 import { authKey, chooseAuth, getSfuToken, mayShareOpenId, pickTransport, retryDelay, serverOf, tokenTarget } from './sfu.js';
 import type { CallTransport, SfuAuth } from './sfu.js';
@@ -37,6 +40,8 @@ export type ActiveCall = {
 	leave(): Promise<void>;
 	/** Turns RNNoise on or off, and tells what is in use afterwards. */
 	setNoiseSuppression(on: boolean): Promise<NoiseMode>;
+	/** Mutes or unmutes our microphone. The track stays published (#4500). */
+	setMicrophoneMuted(muted: boolean): Promise<void>;
 };
 
 export type CallCallbacks = {
@@ -60,6 +65,8 @@ export type CallCallbacks = {
 	onDelayedLeave?(available: boolean): void;
 	/** What cleans up our microphone now (#4496). */
 	onNoiseMode?(mode: NoiseMode): void;
+	/** Who is in the call, and who speaks or has muted (#4500). */
+	onParticipants?(participants: CallParticipant[]): void;
 };
 
 // マイクの取り方。RNNoise を使うときは、ブラウザ標準のノイズ除去を切る (二重にかけると
@@ -224,6 +231,19 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 	const roomKeys = new Map<LiveKitRoom, RoomKeyProvider>();
 	const audio = new Map<RemoteTrack, { el: HTMLMediaElement; lk: LiveKitRoom }>();
 	let leaving = false;
+	// 参加者の一覧を作る処理。接続と参加者の表が揃ってから入れる
+	let participantsOf: (() => CallParticipant[]) | null = null;
+	// 知らせが続けて来ても (話し始め・止めなど)、一覧を作り直すのは 1 回にまとめる
+	let participantsQueued = false;
+	const reportParticipants = (): void => {
+		if (leaving || participantsQueued) return;
+		participantsQueued = true;
+		queueMicrotask(() => {
+			participantsQueued = false;
+			if (leaving || participantsOf == null) return;
+			callbacks.onParticipants?.(participantsOf());
+		});
+	};
 	const dropAudio = (track: RemoteTrack): void => {
 		const a = audio.get(track);
 		if (a == null) return;
@@ -263,6 +283,10 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 			dropAudio(track);
 			callbacks.onRemoteAudio(audio.size);
 		});
+		// 参加者の一覧に出す、話しているか・マイクを切っているか。自分の分も、自分の接続で届く
+		for (const ev of [LiveKitEvent.Connected, LiveKitEvent.ParticipantConnected, LiveKitEvent.ParticipantDisconnected, LiveKitEvent.TrackPublished, LiveKitEvent.TrackUnpublished, LiveKitEvent.TrackMuted, LiveKitEvent.TrackUnmuted, LiveKitEvent.ActiveSpeakersChanged]) {
+			r.on(ev, reportParticipants);
+		}
 		return r;
 	};
 	// 切った接続の音声は、知らせを待たずに外す
@@ -281,7 +305,9 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 		roomKeys.delete(r);
 		if (keys != null) keyProvider?.release(keys);
 		// 既定の stopTracks でマイクも止める。dispose() は E2EE の worker も止める
-		return r.disconnect().finally(() => r.dispose());
+		const done = r.disconnect().finally(() => r.dispose());
+		reportParticipants();
+		return done;
 	};
 
 	const lk = newLiveKitRoom(publisherTarget?.identity ?? null);
@@ -378,7 +404,12 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 			const target = tokenTarget(token.url, token.jwt);
 			s.target = target?.room ?? null;
 			// 相乗りになっても失敗の回数は消さない (つながった接続が持つのではないので)
-			if (s.target != null && (s.target === publisherTarget?.room || [...subscribers.values()].some(o => o !== s && o.lk != null && o.target === s.target))) return;
+			if (s.target != null && (s.target === publisherTarget?.room || [...subscribers.values()].some(o => o !== s && o.lk != null && o.target === s.target))) {
+				// 相乗り先の接続には、その人がもうつながっていることが多い (知らせは届き済み)。
+				// 一覧を作り直さないと、「音声につないでいません」のまま残る
+				reportParticipants();
+				return;
+			}
 			const r = newLiveKitRoom(target?.identity ?? null);
 			s.lk = r;
 			// 相手の SFU から切れた。間を空けてつなぎ直す (自分の SFU とは違い、通話は続ける)
@@ -389,6 +420,7 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 			// メディアの復号は、encryption を渡した接続なら LiveKit がトラックごとに行う
 			await r.connect(token.url, token.jwt);
 			s.connectedAt = Date.now();
+			reportParticipants();
 		} catch (err) {
 			// 途中で要らなくなった (相手が抜けた、退出した) ときは、失敗として数えない
 			if (s.closed) return;
@@ -398,15 +430,49 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 			fail(auth.kind === 'csApi' && !csApiUsable && isTokenEndpointMissing(err));
 		}
 	};
+	// 参加者の声を聞く SFU のトークンの取り方
+	const authOf = (m: CallMembership): SfuAuth | null => {
+		const t = pickTransport(m.transports);
+		return t == null ? null : chooseAuth(t, serverOf(m.sender), csApiUsable);
+	};
+	// 参加者の声が届く接続。**その人の transport が指す接続の中だけで探す。** 別の SFU が
+	// 同じ名前の参加者を出しても、その人の状態として読まない
+	const roomOf = (m: CallMembership): LiveKitRoom | null => {
+		const auth = authOf(m);
+		if (auth == null) return null;
+		const key = authKey(auth);
+		if (key === ownKey) return lk;
+		const s = subscribers.get(key);
+		if (s == null) return null;
+		if (s.lk != null) return s.lk;
+		// 相乗り。行き着く先の接続を探す
+		if (s.target == null) return null;
+		if (s.target === publisherTarget?.room) return lk;
+		for (const o of subscribers.values()) if (o.lk != null && o.target === s.target) return o.lk;
+		return null;
+	};
+	const mediaOf = (m: CallMembership): MediaState | null => {
+		const r = roomOf(m);
+		if (r == null) return null;
+		const p = findByIdentity([...m.backendIdentities, m.rtcBackendIdentity], r.remoteParticipants);
+		if (p == null) return null;
+		const mic = p.getTrackPublication(Track.Source.Microphone);
+		return { speaking: p.isSpeaking, muted: mic == null || mic.isMuted };
+	};
+	participantsOf = (): CallParticipant[] => {
+		const mic = lk.localParticipant.getTrackPublication(Track.Source.Microphone);
+		const selfMedia = { speaking: lk.localParticipant.isSpeaking, muted: mic == null || mic.isMuted };
+		return listParticipants(session.memberships, own, selfMedia, mediaOf);
+	};
+
 	// 参加者の一覧から、つなぐべき SFU を決め、増えた分はつなぎ、減った分は切る
 	const reconcileSubscribers = (): void => {
 		if (leaving) return;
 		const wanted = new Map<string, { auth: SfuAuth; senders: Set<string> }>();
 		for (const m of session.memberships) {
 			if (m.userId === userId && m.deviceId === deviceId) continue;
-			const t = pickTransport(m.transports);
 			const sender = serverOf(m.sender);
-			const auth = t == null ? null : chooseAuth(t, sender, csApiUsable);
+			const auth = authOf(m);
 			if (auth == null) continue;
 			const key = authKey(auth);
 			if (key === ownKey) continue;
@@ -425,6 +491,7 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 			void openSubscriber(key, w.auth, w.senders);
 		}
 		scheduleRetry();
+		reportParticipants();
 	};
 	// 自分の鍵も、ほかの参加者の鍵も、ここで届く (自分の鍵は join の後に作られる)
 	const onKey = (key: Uint8Array<ArrayBuffer>, index: number, membership: CallMembershipIdentityParts, backendIdentity: string): void => {
@@ -653,6 +720,15 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 	return {
 		encrypted,
 		setNoiseSuppression: changeNoiseSuppression,
+		// **トラックは出したまま、止めるだけにする。** 外すと、戻すときにマイクを開き直す
+		// (ノイズ除去の設定もかけ直しになる)。LiveKit はマイクの音を止めて、SFU に切ったことを伝える
+		async setMicrophoneMuted(muted: boolean) {
+			if (leaving) return;
+			const mic = lk.localParticipant.getTrackPublication(Track.Source.Microphone);
+			if (mic == null) throw new Error('マイクを出していません');
+			await (muted ? mic.mute() : mic.unmute());
+			reportParticipants();
+		},
 		// **SFU を先に切る。** 印を消すのを待つと、homeserver が遅いあいだマイクが流れ続ける
 		async leave() {
 			if (leaving) return;

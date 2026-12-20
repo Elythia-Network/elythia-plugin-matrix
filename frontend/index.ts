@@ -6,6 +6,7 @@
 import { defineAsyncComponent } from 'vue';
 import { definePlugin } from '@/plugin-api.js';
 import CallBanner from './CallBanner.vue';
+import { initNavigation } from './navigation.js';
 import { initServerConfig } from './serverConfig.js';
 
 // **入口には、ページの登録とナビの項目と、通話中の帯だけを置く。** この入口は、Matrix を
@@ -29,6 +30,11 @@ export default definePlugin({
 			navIcon: 'ti ti-messages',
 		},
 		{
+			// 通話の画面 (Elythia-Network/elythia#4500)。通話に入ると開く。ナビには出さない
+			path: '/call',
+			component: defineAsyncComponent(() => import('./CallPage.vue')),
+		},
+		{
 			// OAuth のログインから戻る先。ナビには出さない
 			path: '/callback',
 			component: defineAsyncComponent(() => import('./CallbackPage.vue')),
@@ -38,6 +44,7 @@ export default definePlugin({
 	// 帯は、通話していなければ何も描かない
 	setup(host) {
 		initServerConfig((endpoint, params) => host.api(endpoint, params));
+		initNavigation(host);
 		host.slot('app:banner', { component: CallBanner });
 	},
 });
