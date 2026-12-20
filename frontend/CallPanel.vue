@@ -26,6 +26,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 		<MkButton small :disabled="callState.busy || transport === undefined" @click="join">{{ members.length > 0 ? '通話に参加する' : '通話を始める' }}</MkButton>
 	</template>
 	<MkSwitch :modelValue="callState.noiseSuppression" :disabled="callState.busy || callState.noiseSwitching" data-testid="matrix-call-noise-switch" @update:modelValue="setNoiseSuppression">マイクのノイズ除去(RNNoise)</MkSwitch>
+	<MkButton v-if="callState.call == null && transport != null" small data-testid="matrix-devices-toggle" @click="devicesOpen = !devicesOpen"><i class="ti ti-settings"></i> マイクとスピーカー</MkButton>
+	<DeviceSettings v-if="devicesOpen && callState.call == null" :class="$style.devices"/>
 	<span v-if="members.length > 0" :class="$style.members" data-testid="matrix-call-members">{{ members.join(', ') }}</span>
 	<span v-if="callState.error !== ''" :class="$style.error">{{ callState.error }}</span>
 </div>
@@ -41,6 +43,7 @@ import { findCallTransport } from './rtc.js';
 import type { CallTransport } from './rtc.js';
 import { callState, leaveCall, noiseLabel, setNoiseSuppression, startCall } from './callState.js';
 import { openCallScreen } from './navigation.js';
+import DeviceSettings from './DeviceSettings.vue';
 
 const props = defineProps<{
 	client: MatrixClient;
@@ -50,6 +53,8 @@ const props = defineProps<{
 // undefined: 確かめている途中、null: この homeserver は通話に対応していない
 const transport = shallowRef<CallTransport | null | undefined>(undefined);
 const tick = ref(0);
+// 通話に入る前に、マイクとスピーカーを選んで試す欄 (#4501)
+const devicesOpen = ref(false);
 let session: MatrixRTCSession | null = null;
 let unmounted = false;
 // この欄が見えているか。KeepAlive で退避されると deactivated になる
@@ -124,6 +129,11 @@ onBeforeUnmount(() => {
 
 .muted {
 	opacity: 0.8;
+}
+
+.devices {
+	flex-basis: 100%;
+	max-width: 600px;
 }
 
 .link {
