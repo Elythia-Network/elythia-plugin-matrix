@@ -66,6 +66,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 				<MkSwitch :modelValue="callState.noiseSuppression" :disabled="callState.busy || callState.noiseSwitching" data-testid="matrix-call-noise-switch" @update:modelValue="setNoiseSuppression">マイクのノイズ除去(RNNoise)</MkSwitch>
 				<span :class="$style.muted" data-testid="matrix-call-noise" :data-mode="callState.noiseMode ?? undefined">{{ noiseLabel() }}</span>
 			</div>
+			<DeviceSettings :class="$style.devices"/>
 		</template>
 		<div v-else :class="$style.idle" data-testid="matrix-call-idle">
 			<div>通話していません。</div>
@@ -82,6 +83,7 @@ import type { MatrixClient } from 'matrix-js-sdk';
 import { MkA, MkButton, MkSwitch, PageWithHeader, definePage } from '@/plugin-api.js';
 import { callState, leaveCall, noiseLabel, setMicrophoneMuted, setNoiseSuppression } from './callState.js';
 import { runningClient } from './runtime.js';
+import DeviceSettings from './DeviceSettings.vue';
 import MxcImage from './MxcImage.vue';
 
 definePage(() => ({ title: '通話', icon: 'ti ti-phone-call' }));
@@ -245,6 +247,10 @@ onBeforeUnmount(deactivate);
 
 .link {
 	color: var(--MI_THEME-accent);
+}
+
+.devices {
+	max-width: 600px;
 }
 
 .muted {

@@ -1317,3 +1317,139 @@ test('call: the call screen opens on joining, lists the participants, shows who 
     for (const t of [e, f]) await t.ctx.close();
   }
 });
+
+// --- マイクとスピーカーの選択 (Elythia-Network/elythia#4501)
+
+// 名前から deviceId を引く (Chrome の偽のデバイスは Fake Audio Input 1 / 2 などの名前)
+async function deviceId(page: Page, kind: MediaDeviceKind, label: string): Promise<string> {
+  const id = await page.evaluate(async ([k, l]) => (await navigator.mediaDevices.enumerateDevices()).find(d => d.kind === k && d.label === l)?.deviceId ?? '', [kind, label] as const);
+  expect(id, `${kind} ${label}`).not.toBe('');
+  return id;
+}
+
+// 今つかんでいるマイク (recordMicConstraints の後に開いたもの) の deviceId
+async function liveMicDevices(page: Page): Promise<string[]> {
+  return page.evaluate(() => (window as unknown as { __micTracks: MediaStreamTrack[] }).__micTracks
+    .filter(t => t.readyState === 'live').map(t => t.getSettings().deviceId ?? ''));
+}
+
+test('call: the chosen microphone and speaker are used, switched during the call, and remembered', async ({ browser }) => {
+  const ROOM_NAME = `devices-${Date.now().toString(36)}`;
+  const adm = await fetch(`${ELYTHIA_API}/api/admin/accounts/create`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'root', password: PW }) });
+  expect([200, 400, 403]).toContain(adm.status);
+  const erinApi = await mxLogin('erin');
+  const frankApi = await mxLogin('frank');
+  const room = await mx('/_matrix/client/v3/createRoom', { token: erinApi, body: {
+    name: ROOM_NAME, preset: 'private_chat', invite: ['@frank:matrix.test'],
+    power_level_content_override: { events: { 'org.matrix.msc3401.call.member': 0 } },
+  } });
+  expect(room.status).toBe(200);
+  const roomId = room.json.room_id as string;
+  expect((await mx(`/_matrix/client/v3/join/${encodeURIComponent(roomId)}`, { token: frankApi, body: {} })).status).toBe(200);
+
+  const e = await openMatrixTab(browser);
+  const f = await openMatrixTab(browser);
+  try {
+    await loginMatrix(e.page, 'erin');
+    await loginMatrix(f.page, 'frank');
+    for (const t of [e, f]) await t.page.getByRole('button', { name: new RegExp(ROOM_NAME) }).click({ timeout: 30_000 });
+    const mic1 = await deviceId(e.page, 'audioinput', 'Fake Audio Input 1');
+    const mic2 = await deviceId(e.page, 'audioinput', 'Fake Audio Input 2');
+    const out1 = await deviceId(e.page, 'audiooutput', 'Fake Audio Output 1');
+
+    // 通話に入る前に選び、試せる
+    await e.page.getByTestId('matrix-devices-toggle').click();
+    const micSelect = e.page.getByTestId('matrix-device-mic');
+    await micSelect.selectOption(mic1);
+    await e.page.getByTestId('matrix-device-speaker').selectOption(out1);
+    // 試しに開いたマイクも数える (通話に入ったら閉じていることを見る)
+    await recordMicConstraints(e.page);
+    await e.page.getByTestId('matrix-mic-test').click();
+    const meter = e.page.getByTestId('matrix-mic-meter');
+    await expect(meter).toHaveAttribute('data-active', 'true', { timeout: 30_000 });
+    await expect.poll(async () => Number(await meter.getAttribute('data-level')), { timeout: 30_000 }).toBeGreaterThan(0.05);
+
+    // 入ると、選んだマイクを頼み、それで開いて、声が届く
+    await e.page.getByRole('button', { name: '通話を始める' }).click({ timeout: 30_000 });
+    await expect(e.page.getByTestId('matrix-call-screen')).toBeVisible({ timeout: 30_000 });
+    await expect(f.page.getByText('通話に1人が参加しています')).toBeVisible({ timeout: 30_000 });
+    await f.page.getByRole('button', { name: '通話に参加する' }).click();
+    expect(await e.page.evaluate(() => (window as unknown as { __mic: { deviceId?: unknown }[] }).__mic.at(-1)?.deviceId)).toEqual({ exact: mic1 });
+    await expect.poll(() => liveMicDevices(e.page), { timeout: 30_000 }).toEqual([mic1]);
+    // 試しに開いたマイクは、通話に入ると閉じている (つかんでいるのは通話のマイクだけ)
+    await expectHearing(f.page, 1);
+    await expect(e.page.getByTestId('matrix-device-mic-missing')).toHaveCount(0);
+    // 相手の声は、選んだスピーカーで鳴らす
+    await expect.poll(() => e.page.evaluate(() => [...document.querySelectorAll<HTMLAudioElement>('[data-testid="matrix-call-audio"] audio')].map(a => a.sinkId)), { timeout: 30_000 }).toEqual([out1]);
+    // 通話の画面のメーターは、通話のマイクを測る
+    const callMeter = e.page.getByTestId('matrix-call-screen').getByTestId('matrix-mic-meter');
+    await expect.poll(async () => Number(await callMeter.getAttribute('data-level')), { timeout: 30_000 }).toBeGreaterThan(0.05);
+
+    // 通話の途中で選び直すと、そのマイクで開き直す。ノイズ除去はかけたまま、声も届き続ける
+    await e.page.getByTestId('matrix-call-screen').getByTestId('matrix-device-mic').selectOption(mic2);
+    await expect.poll(() => liveMicDevices(e.page), { timeout: 30_000 }).toEqual([mic2]);
+    expect(await e.page.evaluate(() => (window as unknown as { __mic: { deviceId?: unknown }[] }).__mic.at(-1)?.deviceId)).toEqual({ exact: mic2 });
+    expect(await lastMicNoiseSuppression(e.page)).toBe(false);
+    await expect(e.page.getByTestId('matrix-call-noise')).toHaveAttribute('data-mode', 'rnnoise');
+    await expectHearing(f.page, 1);
+    // RNNoise を通していても、開いたマイクを正しく読み、戻ったとは出さない
+    await e.page.waitForTimeout(1000);
+    await expect(e.page.getByTestId('matrix-device-mic-missing')).toHaveCount(0);
+    // ノイズ除去を切り替えて開き直しても、選んだマイクのまま
+    await e.page.getByTestId('matrix-call-screen').getByTestId('matrix-call-noise-switch').getByText('マイクのノイズ除去(RNNoise)').click();
+    await expect(e.page.getByTestId('matrix-call-noise')).toHaveAttribute('data-mode', 'browser', { timeout: 30_000 });
+    await expect.poll(() => liveMicDevices(e.page), { timeout: 30_000 }).toEqual([mic2]);
+    expect(await lastMicNoiseSuppression(e.page)).toBe(true);
+    await expectHearing(f.page, 1);
+    // ミュートしても、選び直したマイクでミュートのまま (開き直しても戻らない)
+    await e.page.getByTestId('matrix-call-mute').click();
+    await expect(e.page.getByTestId('matrix-call-mute')).toHaveAttribute('data-muted', 'true', { timeout: 30_000 });
+    await e.page.getByTestId('matrix-call-screen').getByTestId('matrix-device-mic').selectOption(mic1);
+    await expect.poll(() => liveMicDevices(e.page), { timeout: 30_000 }).toEqual([mic1]);
+    await expect.poll(async () => {
+      const levels = await remoteLevels(f.page);
+      return levels.length === 1 && levels[0] < 0.005;
+    }, { timeout: 30_000, intervals: [500] }).toBe(true);
+    await e.page.getByTestId('matrix-call-mute').click();
+    await expectHearing(f.page, 1);
+
+    // 開き直しても、選んだものが残る
+    await e.page.getByTestId('matrix-call-screen').getByRole('button', { name: '退出する' }).click();
+    await expect(e.page.getByTestId('matrix-call-idle')).toBeVisible({ timeout: 30_000 });
+    await e.page.reload({ waitUntil: 'domcontentloaded' });
+    await e.page.getByTestId('user-setup-dialog').waitFor({ timeout: 5000 }).catch(() => {});
+    await dismissDialogs(e.page);
+    await backToRoom(e.page, ROOM_NAME);
+    await e.page.getByTestId('matrix-devices-toggle').click({ timeout: 30_000 });
+    await expect(e.page.getByTestId('matrix-device-mic')).toHaveValue(mic1);
+    await expect(e.page.getByTestId('matrix-device-speaker')).toHaveValue(out1);
+
+    // 選んだマイクが無くなったら (別のマイクの id を覚えている)、そう出して、既定のマイクで入る
+    await e.page.evaluate(() => localStorage.setItem('elythia-plugin-matrix:mic-device', 'a-microphone-that-is-gone'));
+    await e.page.reload({ waitUntil: 'domcontentloaded' });
+    await e.page.getByTestId('user-setup-dialog').waitFor({ timeout: 5000 }).catch(() => {});
+    await dismissDialogs(e.page);
+    await e.page.getByRole('button', { name: new RegExp(ROOM_NAME) }).click({ timeout: 60_000 });
+    await e.page.getByTestId('matrix-devices-toggle').click({ timeout: 30_000 });
+    await expect(e.page.getByTestId('matrix-device-mic-missing')).toBeVisible({ timeout: 30_000 });
+    await recordMicConstraints(e.page);
+    await e.page.getByRole('button', { name: '通話に参加する' }).click({ timeout: 30_000 });
+    // 開いたのは既定のマイクで、選んだものから戻ったと分かっている
+    await expect(e.page.getByTestId('matrix-call-screen').getByTestId('matrix-device-mic-missing')).toHaveAttribute('data-fell-back', 'true', { timeout: 30_000 });
+    await expect.poll(() => liveMicDevices(e.page), { timeout: 30_000 }).toEqual(['default']);
+    await expectHearing(f.page, 1);
+    // 開き直すとき (ノイズ除去の切り替え。上でオフにしたのでオンにする) は、無いマイクを
+    // exact で頼んで失敗し、既定で開き直す
+    await expect(e.page.getByTestId('matrix-call-noise')).toHaveAttribute('data-mode', 'browser');
+    await e.page.getByTestId('matrix-call-screen').getByTestId('matrix-call-noise-switch').getByText('マイクのノイズ除去(RNNoise)').click();
+    await expect(e.page.getByTestId('matrix-call-noise')).toHaveAttribute('data-mode', 'rnnoise', { timeout: 30_000 });
+    expect(await e.page.evaluate(() => (window as unknown as { __mic: { deviceId?: unknown }[] }).__mic.map(m => m.deviceId))).toContainEqual({ exact: 'a-microphone-that-is-gone' });
+    await expect.poll(() => liveMicDevices(e.page), { timeout: 30_000 }).toEqual(['default']);
+    await expectHearing(f.page, 1);
+
+    for (const t of [e, f]) await t.page.getByTestId('matrix-call-screen').getByRole('button', { name: '退出する' }).click();
+    for (const t of [e, f]) expect(t.problems, 'no CSP violations or uncaught errors').toEqual([]);
+  } finally {
+    for (const t of [e, f]) await t.ctx.close();
+  }
+});

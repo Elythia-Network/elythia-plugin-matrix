@@ -12,6 +12,7 @@ import { markRaw, reactive } from 'vue';
 import type { MatrixClient, Room } from 'matrix-js-sdk';
 import type { ActiveCall, NoiseMode } from './call.js';
 import type { CallParticipant } from './participants.js';
+import { fellBack, loadDevice, saveDevice } from './devices.js';
 import { loadNoiseSuppression, saveNoiseSuppression } from './session.js';
 import type { CallTransport } from './rtc.js';
 
@@ -43,6 +44,18 @@ export const callState = reactive({
 	micMuted: false,
 	/** Whether the microphone is being muted or unmuted. */
 	micSwitching: false,
+	/** The microphone chosen on this device, or null for the default (#4501). */
+	micDevice: loadDevice('audioinput'),
+	/** The output chosen on this device, or null for the default. */
+	speakerDevice: loadDevice('audiooutput'),
+	/** The microphone that actually opened in the current call. */
+	micOpened: null as string | null,
+	/** Whether the current call opened another microphone than the chosen one. */
+	micFellBack: false,
+	/** Whether the chosen output could not be used in the current call. */
+	speakerFailed: false,
+	/** Whether the microphone is being switched in the current call. */
+	micDeviceSwitching: false,
 });
 
 // 参加の途中で抜けるよう頼まれた (ログアウトなど)。参加が済んだら、すぐに抜ける
@@ -89,6 +102,10 @@ function reset(): void {
 	callState.participants = [];
 	callState.micMuted = false;
 	callState.micSwitching = false;
+	callState.micOpened = null;
+	callState.micFellBack = false;
+	callState.speakerFailed = false;
+	callState.micDeviceSwitching = false;
 }
 
 function ended(): void {
@@ -135,6 +152,13 @@ async function join(client: MatrixClient, room: Room, transport: CallTransport):
 			onNoiseMode: mode => {
 				callState.noiseMode = mode;
 			},
+			onMicDevice: id => {
+				callState.micOpened = id ?? null;
+				callState.micFellBack = fellBack(callState.micDevice, id);
+			},
+			onSpeakerFailed: id => {
+				if (callState.speakerDevice === id) callState.speakerFailed = true;
+			},
 			onParticipants: list => {
 				callState.participants = list;
 				// **ボタンの表示は、LiveKit の実際の状態に合わせる。** SFU からの遠隔のミュートや、
@@ -146,7 +170,7 @@ async function join(client: MatrixClient, room: Room, transport: CallTransport):
 					callState.error = reason;
 				});
 			},
-		}, { noiseSuppression: callState.noiseSuppression });
+		}, { noiseSuppression: callState.noiseSuppression, micDevice: callState.micDevice, speakerDevice: callState.speakerDevice });
 		if (cancelJoin) {
 			callState.noiseMode = null;
 			callState.participants = [];
@@ -230,4 +254,36 @@ export function noiseLabel(): string {
 	if (callState.noiseMode === 'rnnoise') return 'ノイズ除去: RNNoise';
 	if (callState.noiseSuppression && callState.noiseMode === 'browser') return 'ノイズ除去: RNNoiseを使えなかったため、ブラウザ標準のものを使っています';
 	return 'ノイズ除去: ブラウザ標準';
+}
+
+/** Chooses the microphone for this device, and switches to it in the current call if any (#4501). */
+export async function setMicDevice(id: string | null): Promise<void> {
+	const previous = callState.micDevice;
+	callState.micDevice = id;
+	saveDevice('audioinput', id);
+	const call = callState.call;
+	if (call == null) return;
+	callState.micDeviceSwitching = true;
+	try {
+		await call.setMicrophoneDevice(id);
+	} catch (err) {
+		// 前のマイクに戻っている (call.ts)。選んだものも戻し、次の参加で失敗したものを使わない
+		if (callState.micDevice === id) {
+			callState.micDevice = previous;
+			saveDevice('audioinput', previous);
+			// 前のマイクで開き直した知らせは、戻す前の選択と比べている。戻した選択で比べ直す
+			if (callState.call === call) callState.micFellBack = fellBack(previous, callState.micOpened ?? undefined);
+		}
+		if (callState.call === call) callState.error = message(err);
+	} finally {
+		if (callState.call === call) callState.micDeviceSwitching = false;
+	}
+}
+
+/** Chooses the output for this device, and plays the current call through it if any. */
+export async function setSpeakerDevice(id: string | null): Promise<void> {
+	callState.speakerDevice = id;
+	callState.speakerFailed = false;
+	saveDevice('audiooutput', id);
+	await callState.call?.setSpeakerDevice(id);
 }

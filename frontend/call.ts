@@ -15,13 +15,14 @@
 // 受け取るだけの接続を作って聞く。別の homeserver の利用者は、それぞれ自分の
 // homeserver の SFU で話すため。
 
-import { BaseKeyProvider, Room as LiveKitRoom, RoomEvent as LiveKitEvent, Track, isE2EESupported } from 'livekit-client';
+import { BaseKeyProvider, Room as LiveKitRoom, RoomEvent as LiveKitEvent, Track, TrackEvent, isE2EESupported } from 'livekit-client';
 import type { AudioCaptureOptions, LocalAudioTrack, RemoteTrack } from 'livekit-client';
 import E2EEWorker from 'livekit-client/e2ee-worker?worker';
 import { MatrixRTCSessionEvent, MembershipManagerEvent, Status } from 'matrix-js-sdk/lib/matrixrtc/index.js';
 import type { CallMembership } from 'matrix-js-sdk/lib/matrixrtc/index.js';
 import type { CallMembershipIdentityParts } from 'matrix-js-sdk/lib/matrixrtc/EncryptionManager.js';
 import type { MatrixClient, Room } from 'matrix-js-sdk';
+import { deviceConstraint, isDeviceMissingError, openWithFallback, openableDevice, presentDevices, probeDevice } from './devices.js';
 import { isStaleOwnKey, mayPlayRemoteTrack } from './mediaKeys.js';
 import { findByIdentity, listParticipants } from './participants.js';
 import type { CallParticipant, MediaState } from './participants.js';
@@ -42,6 +43,21 @@ export type ActiveCall = {
 	setNoiseSuppression(on: boolean): Promise<NoiseMode>;
 	/** Mutes or unmutes our microphone. The track stays published (#4500). */
 	setMicrophoneMuted(muted: boolean): Promise<void>;
+	/** Opens another microphone (null: the browser's default), keeping noise suppression (#4501). */
+	setMicrophoneDevice(deviceId: string | null): Promise<void>;
+	/** Plays the others through another output (null: the browser's default), where the browser can (#4501). */
+	setSpeakerDevice(deviceId: string | null): Promise<void>;
+	/** The microphone track as captured, before noise suppression, for the input meter. */
+	microphoneTrack(): MediaStreamTrack | null;
+};
+
+/** How to open the microphone and play the others when joining. */
+export type CallOptions = {
+	noiseSuppression: boolean;
+	/** The microphone to ask for, or null for the browser's default. */
+	micDevice?: string | null;
+	/** The output to play through, or null for the browser's default. */
+	speakerDevice?: string | null;
 };
 
 export type CallCallbacks = {
@@ -67,13 +83,23 @@ export type CallCallbacks = {
 	onNoiseMode?(mode: NoiseMode): void;
 	/** Who is in the call, and who speaks or has muted (#4500). */
 	onParticipants?(participants: CallParticipant[]): void;
+	/** The microphone that actually opened (its deviceId), after joining, switching, or reopening (#4501). */
+	onMicDevice?(deviceId: string | undefined): void;
+	/** The output could not be used; the others play through the default output. */
+	onSpeakerFailed?(deviceId: string): void;
 };
 
 // マイクの取り方。RNNoise を使うときは、ブラウザ標準のノイズ除去を切る (二重にかけると
 // 声が崩れる)。LiveKit は既定で voiceIsolation を足し、対応するブラウザではそれが
 // noiseSuppression より優先されるので、それも切る。エコー除去と音量の自動調整は残す
-function micOptions(rnnoise: boolean): AudioCaptureOptions {
-	return { echoCancellation: true, autoGainControl: true, noiseSuppression: !rnnoise, voiceIsolation: !rnnoise };
+// 選んだマイクも、開き直すたびに頼む (頼まないと既定のマイクに戻る。#4501)
+function micOptions(rnnoise: boolean, deviceId: string | null): AudioCaptureOptions {
+	return { echoCancellation: true, autoGainControl: true, noiseSuppression: !rnnoise, voiceIsolation: !rnnoise, ...deviceConstraint(deviceId) };
+}
+
+// 出力先を変えられるブラウザか (Firefox は設定によっては持たない)
+function sinkSupported(): boolean {
+	return typeof HTMLMediaElement !== 'undefined' && 'setSinkId' in HTMLMediaElement.prototype;
 }
 
 function rnnoiseSupported(): boolean {
@@ -185,7 +211,7 @@ class MatrixKeyProvider {
  * **メディアを暗号化するのは、暗号化したルームだけ。** Element Call と Element X も
  * ルームが暗号化されているかで決めるので、そろえないと互いの声を復号できない。
  */
-export async function joinCall(client: MatrixClient, room: Room, transport: CallTransport, audioHost: HTMLElement, callbacks: CallCallbacks, options: { noiseSuppression: boolean } = { noiseSuppression: false }): Promise<ActiveCall> {
+export async function joinCall(client: MatrixClient, room: Room, transport: CallTransport, audioHost: HTMLElement, callbacks: CallCallbacks, options: CallOptions = { noiseSuppression: false }): Promise<ActiveCall> {
 	const session = client.matrixRTC.getRoomSession(room);
 	const userId = client.getSafeUserId();
 	const deviceId = client.getDeviceId();
@@ -231,6 +257,19 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 	const roomKeys = new Map<LiveKitRoom, RoomKeyProvider>();
 	const audio = new Map<RemoteTrack, { el: HTMLMediaElement; lk: LiveKitRoom }>();
 	let leaving = false;
+	let micDevice = options.micDevice ?? null;
+	let speakerDevice = options.speakerDevice ?? null;
+	// 相手の声の出力先を変える。変えられなければ既定に戻し、そのことを知らせる
+	const applySink = (el: HTMLMediaElement): void => {
+		if (!sinkSupported()) return;
+		const id = speakerDevice;
+		el.setSinkId(id ?? '').catch((err: unknown) => {
+			if (id == null || speakerDevice !== id) return;
+			console.warn(`[matrix] could not play through the chosen output; using the default`, err);
+			void el.setSinkId('').catch(() => {});
+			if (!leaving) callbacks.onSpeakerFailed?.(id);
+		});
+	};
 	// 参加者の一覧を作る処理。接続と参加者の表が揃ってから入れる
 	let participantsOf: (() => CallParticipant[]) | null = null;
 	// 知らせが続けて来ても (話し始め・止めなど)、一覧を作り直すのは 1 回にまとめる
@@ -274,6 +313,7 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 				return;
 			}
 			const el = track.attach();
+			applySink(el);
 			audioHost.appendChild(el);
 			audio.set(track, { el, lk: r });
 			callbacks.onRemoteAudio(audio.size);
@@ -591,6 +631,12 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 
 	let noiseMode: NoiseMode = 'browser';
 	const micTrack = (): LocalAudioTrack | undefined => lk.localParticipant.getTrackPublication(Track.Source.Microphone)?.audioTrack;
+	const reportMicDevice = (): void => {
+		if (leaving) return;
+		// **元のマイクのトラックを読む。** mediaStreamTrack は、RNNoise があると処理後の
+		// (WebAudio の) トラックを返し、どのマイクかが分からない
+		callbacks.onMicDevice?.(micTrack()?.getSourceTrackSettings().deviceId);
+	};
 	// 切り替えが重ならないよう、順に行う
 	let noiseChange: Promise<unknown> = Promise.resolve();
 	const setNoiseMode = (mode: NoiseMode): void => {
@@ -609,7 +655,7 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 		};
 		const reopenMic = async (rnnoise: boolean): Promise<void> => {
 			stillHere();
-			await track.restartTrack(micOptions(rnnoise));
+			await openWithFallback(micDevice, id => track.restartTrack(micOptions(rnnoise, id)));
 			if (leaving) {
 				track.stop();
 				throw new LeftCallError();
@@ -689,7 +735,17 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 		await lk.connect(publisherToken.url, publisherToken.jwt);
 		// RNNoise を使えないブラウザでは、最初からブラウザ標準のノイズ除去で開く (開き直さない)
 		const wantRnnoise = options.noiseSuppression && rnnoiseSupported();
-		await lk.localParticipant.setMicrophoneEnabled(true, micOptions(wantRnnoise));
+		// **無くなったマイクは、開く前に外す。** setMicrophoneEnabled は開けないと公開の予約を
+		// 取り消し、続けて開き直しても相手に声が届かなかった (実測)。開き直しは restartTrack で行う
+		const present = await presentDevices('audioinput');
+		let firstDevice = openableDevice(micDevice, present.options, present.labeled);
+		// 名前が読めない (許可が「毎回確認」など) と、一覧からは無くなったか分からない。開けるか先に試す
+		if (firstDevice != null && !present.labeled) firstDevice = await probeDevice(firstDevice);
+		await lk.localParticipant.setMicrophoneEnabled(true, micOptions(wantRnnoise, firstDevice));
+		// 実際に開いたマイクを知らせる。抜かれたマイクを LiveKit が開き直したときも
+		const opened = micTrack();
+		opened?.on(TrackEvent.Restarted, reportMicDevice);
+		reportMicDevice();
 		// 参加のときの適用も、切り替えと同じ鎖に乗せる。乗せないと、適用の途中で RNNoise が
 		// 壊れたときの戻しが、適用より先に走って何もしない
 		const first = applyNoiseSuppression(wantRnnoise, false);
@@ -720,13 +776,60 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 	return {
 		encrypted,
 		setNoiseSuppression: changeNoiseSuppression,
+		// ノイズ除去の切り替えと同じ鎖に乗せる (どちらもマイクを開き直す)。開いている
+		// 形 (RNNoise のときはブラウザ標準のノイズ除去を切る) は変えず、RNNoise の処理は
+		// LiveKit が新しいトラックへ付け直す
+		setMicrophoneDevice(deviceId: string | null) {
+			const next = noiseChange.then(async () => {
+				if (leaving) return;
+				const track = micTrack();
+				if (track == null) return;
+				const previous = micDevice;
+				micDevice = deviceId;
+				try {
+					await openWithFallback(deviceId, id => track.restartTrack(micOptions(noiseMode === 'rnnoise', id)));
+				} catch (err) {
+					// LiveKit は開き直す前に今のマイクを止めるので、失敗すると無音が残る。前のマイクで開き直す
+					micDevice = previous;
+					if (!leaving) await openWithFallback(previous, id => track.restartTrack(micOptions(noiseMode === 'rnnoise', id))).catch(() => {});
+					throw new Error(`マイクを切り替えられませんでした: ${err instanceof Error ? err.message : String(err)}`);
+				} finally {
+					if (leaving) track.stop();
+				}
+				reportMicDevice();
+			});
+			noiseChange = next.catch(() => {});
+			return next;
+		},
+		async setSpeakerDevice(deviceId: string | null) {
+			speakerDevice = deviceId;
+			for (const { el } of audio.values()) applySink(el);
+		},
+		// LiveKit は開き直すたびに、元のマイクのトラックだけを入れた mediaStream を作る
+		microphoneTrack() {
+			return micTrack()?.mediaStream?.getAudioTracks()[0] ?? null;
+		},
 		// **トラックは出したまま、止めるだけにする。** 外すと、戻すときにマイクを開き直す
 		// (ノイズ除去の設定もかけ直しになる)。LiveKit はマイクの音を止めて、SFU に切ったことを伝える
 		async setMicrophoneMuted(muted: boolean) {
 			if (leaving) return;
 			const mic = lk.localParticipant.getTrackPublication(Track.Source.Microphone);
 			if (mic == null) throw new Error('マイクを出していません');
-			await (muted ? mic.mute() : mic.unmute());
+			try {
+				await (muted ? mic.mute() : mic.unmute());
+			} catch (err) {
+				// ミュート中にマイクが抜かれると、LiveKit は戻すときに抜けたマイクを exact で
+				// 開こうとして失敗する。既定のマイクで開き直してから戻す
+				const track = micTrack();
+				if (muted || track == null || !isDeviceMissingError(err)) throw err;
+				await track.restartTrack(micOptions(noiseMode === 'rnnoise', null));
+				if (leaving) {
+					track.stop();
+					return;
+				}
+				await mic.unmute();
+				reportMicDevice();
+			}
 			reportParticipants();
 		},
 		// **SFU を先に切る。** 印を消すのを待つと、homeserver が遅いあいだマイクが流れ続ける
