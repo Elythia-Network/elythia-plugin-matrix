@@ -10,8 +10,9 @@ SPDX-License-Identifier: AGPL-3.0-only
 		<span v-if="callState.call?.encrypted" :class="$style.muted" data-testid="matrix-call-encryption" :data-key-index="callState.ownKeyIndex"><i class="ti ti-lock"></i> 暗号化しています</span>
 		<span v-else :class="$style.muted" data-testid="matrix-call-encryption"><i class="ti ti-lock-open"></i> 暗号化していません</span>
 		<span :class="$style.muted" data-testid="matrix-call-remote-audio" :data-count="callState.remoteAudio">受信している音声: {{ callState.remoteAudio }}</span>
+		<MkA to="/plugin/matrix/call" :class="$style.link" data-testid="matrix-call-open-screen">通話の画面を開く</MkA>
 		<MkButton small danger :disabled="callState.busy" @click="leaveCall">退出する</MkButton>
-		<span :class="$style.muted" data-testid="matrix-call-noise" :data-mode="callState.noiseMode ?? undefined">{{ noiseLabel }}</span>
+		<span :class="$style.muted" data-testid="matrix-call-noise" :data-mode="callState.noiseMode ?? undefined">{{ noiseLabel() }}</span>
 		<span v-if="callState.probablyLeft" :class="$style.error" data-testid="matrix-call-probably-left">homeserverとつながらないため、ほかの人からは退出したように見えています</span>
 		<span v-if="callState.delayedLeave === false" :class="$style.muted" data-testid="matrix-call-no-delayed-leave">このhomeserverは退出の予約に対応していません。回線が切れたりブラウザが落ちたりすると、通話中のまま残ることがあります</span>
 	</template>
@@ -31,14 +32,15 @@ SPDX-License-Identifier: AGPL-3.0-only
 </template>
 
 <script lang="ts" setup>
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue';
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef } from 'vue';
 import { MatrixRTCSessionEvent } from 'matrix-js-sdk/lib/matrixrtc/index.js';
 import type { MatrixRTCSession } from 'matrix-js-sdk/lib/matrixrtc/index.js';
 import type { MatrixClient, Room } from 'matrix-js-sdk';
-import { MkButton, MkSwitch } from '@/plugin-api.js';
+import { MkA, MkButton, MkSwitch } from '@/plugin-api.js';
 import { findCallTransport } from './rtc.js';
 import type { CallTransport } from './rtc.js';
-import { callState, leaveCall, setNoiseSuppression, startCall } from './callState.js';
+import { callState, leaveCall, noiseLabel, setNoiseSuppression, startCall } from './callState.js';
+import { openCallScreen } from './navigation.js';
 
 const props = defineProps<{
 	client: MatrixClient;
@@ -50,17 +52,12 @@ const transport = shallowRef<CallTransport | null | undefined>(undefined);
 const tick = ref(0);
 let session: MatrixRTCSession | null = null;
 let unmounted = false;
+// この欄が見えているか。KeepAlive で退避されると deactivated になる
+let shown = true;
 
 // このルームの通話に、このタブが参加しているか。**ルームや画面を離れても通話は続く**
 // (Elythia-Network/elythia#4494)。抜けるのは、退出を押したとき (帯からも押せる)
 const here = computed(() => callState.call != null && callState.roomId === props.room.roomId);
-
-const noiseLabel = computed(() => {
-	if (callState.noiseSwitching) return 'ノイズ除去: 切り替えています';
-	if (callState.noiseMode === 'rnnoise') return 'ノイズ除去: RNNoise';
-	if (callState.noiseSuppression && callState.noiseMode === 'browser') return 'ノイズ除去: RNNoiseを使えなかったため、ブラウザ標準のものを使っています';
-	return 'ノイズ除去: ブラウザ標準';
-});
 
 const members = computed(() => {
 	void tick.value;
@@ -79,6 +76,10 @@ async function join(): Promise<void> {
 		return;
 	}
 	await startCall(props.client, props.room, t);
+	// 入れたら通話の画面を開く。**このルームの通話に入れたときだけ。** 失敗したときや、
+	// 待っている間にほかの画面へ移ったとき (本体はこの画面を KeepAlive で取っておくので、
+	// unmount されないことがある) は移らない
+	if (!unmounted && shown && callState.pageOpen && callState.call != null && callState.roomId === props.room.roomId) openCallScreen();
 }
 
 onMounted(async () => {
@@ -87,6 +88,14 @@ onMounted(async () => {
 	tick.value++;
 	const t = await findCallTransport(props.client);
 	if (!unmounted) transport.value = t;
+});
+
+onActivated(() => {
+	shown = true;
+});
+
+onDeactivated(() => {
+	shown = false;
 });
 
 onBeforeUnmount(() => {
@@ -115,6 +124,10 @@ onBeforeUnmount(() => {
 
 .muted {
 	opacity: 0.8;
+}
+
+.link {
+	color: var(--MI_THEME-accent);
 }
 
 .error {

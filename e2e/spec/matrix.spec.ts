@@ -103,6 +103,12 @@ async function expectHearing(page: Page, voices: number) {
   }, { timeout: 30_000, intervals: [500] }).toBe(true);
 }
 
+// 通話の画面 (#4500) で、通話していないときの案内から Matrix の画面へ戻り、ルームを開く
+async function backToRoom(page: Page, roomName: string) {
+  await page.getByTestId('matrix-call-idle').getByRole('link', { name: 'Matrixを開く' }).click({ timeout: 30_000 });
+  await page.getByRole('button', { name: new RegExp(roomName) }).click({ timeout: 60_000 });
+}
+
 // 1x1 の PNG
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
 
@@ -422,9 +428,9 @@ test('call: two browsers join a call through LiveKit and receive each other\'s a
   const callMemberCount = async () => ((await mx(`/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/state`, { token: frankApi })).json as { type: string; content: Record<string, unknown> }[])
     .filter(ev => ev.type === 'org.matrix.msc3401.call.member' && Object.keys(ev.content).length > 0).length;
 
-  // erin はルームの画面を離れ、Elythia のほかの画面へ移っても、通話を続ける (#4494)。
-  // どの画面にも出る帯に、通話中であることが出る
-  await e.page.locator('button:has(.ti-arrow-left)').first().click();
+  // erin は通話の画面 (入ると開く、#4500) を離れ、Elythia のほかの画面へ移っても、通話を
+  // 続ける (#4494)。どの画面にも出る帯に、通話中であることが出る
+  await expect(e.page.getByTestId('matrix-call-screen')).toBeVisible();
   await e.page.locator('a[href="/"]').first().click();
   const banner = e.page.getByTestId('matrix-call-banner');
   await expect(banner).toContainText(ROOM_NAME, { timeout: 30_000 });
@@ -439,8 +445,9 @@ test('call: two browsers join a call through LiveKit and receive each other\'s a
   await expectHearing(e.page, 1);
   await expectHearing(f.page, 1);
   expect(await callMemberCount()).toBe(2);
-  // 帯から Matrix の画面へ戻ると、通話しているルームが開く。帯はそこでは出ない
-  await banner.getByRole('link', { name: 'Matrixを開く' }).click();
+  // 帯から通話の画面を開ける。帯はそこでは出ない
+  await banner.getByRole('link', { name: '通話の画面を開く' }).click();
+  await expect(e.page.getByTestId('matrix-call-screen')).toBeVisible({ timeout: 30_000 });
   await expect(e.page.getByTestId('matrix-call-active')).toBeVisible({ timeout: 30_000 });
   await expect(banner).toHaveCount(0);
   // もう一度離れて、帯から抜ける。抜けると、Matrix の同期も止まる
@@ -459,19 +466,20 @@ test('call: two browsers join a call through LiveKit and receive each other\'s a
 
   // frank も抜けると、通話に誰もいなくなる
   await f.page.getByRole('button', { name: '退出する' }).click();
-  await expect(f.page.getByRole('button', { name: '通話を始める' })).toBeVisible({ timeout: 30_000 });
-  const after = await mx(`/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/state`, { token: frankApi });
-  expect((after.json as { type: string; content: Record<string, unknown> }[])
-    .filter(ev => ev.type === 'org.matrix.msc3401.call.member' && Object.keys(ev.content).length > 0)).toEqual([]);
+  // 通話の画面は退出を押すとすぐ切り替わる。印が消えるのは、退出の印を送り終えてから
+  await expect(f.page.getByTestId('matrix-call-idle')).toBeVisible({ timeout: 30_000 });
+  await expect.poll(callMemberCount, { timeout: 30_000 }).toBe(0);
 
   // 参加の印を送る権限が無い人は、SFU につながる前に断られる
   const noPerm = await mx('/_matrix/client/v3/createRoom', { token: erinApi, body: { name: `${ROOM_NAME}-np`, preset: 'private_chat', invite: ['@frank:matrix.test'] } });
   expect(noPerm.status).toBe(200);
   expect((await mx(`/_matrix/client/v3/join/${encodeURIComponent(noPerm.json.room_id as string)}`, { token: frankApi, body: {} })).status).toBe(200);
-  await f.page.locator('button:has(.ti-arrow-left)').first().click();
-  await f.page.getByRole('button', { name: new RegExp(`${ROOM_NAME}-np`) }).click({ timeout: 30_000 });
+  await backToRoom(f.page, `${ROOM_NAME}-np`);
   await f.page.getByRole('button', { name: '通話を始める' }).click({ timeout: 30_000 });
   await expect(f.page.getByText('このルームでは、通話に参加する権限がありません')).toBeVisible({ timeout: 30_000 });
+  // 入れなかったときは、通話の画面へ移らない (#4500)
+  await expect(f.page).toHaveURL(/\/plugin\/matrix$/);
+  await expect(f.page.getByTestId('matrix-call-screen')).toHaveCount(0);
 
   // SFU を広告しない homeserver では、通話できないと出る
   const g = await openMatrixTab(browser);
@@ -906,9 +914,12 @@ test('call: our OpenID token goes only to JWT services that the member\'s homese
   // frank は erin の SFU (homeserver 経由) で erin を聞ける。erin は frank の印を受け取っても、
   // frank の SFU へトークンを送らないので、frank を聞けない
   await expectHearing(f.page, 1);
-  await expect(e.page.getByTestId('matrix-call-members')).toContainText('frank', { timeout: 30_000 });
+  // erin の通話の画面には、frank は並ぶが、音声にはつないでいない
+  const frankTile = e.page.locator('[data-testid="matrix-call-participant"][data-user-id="@frank:matrix.test"]');
+  await expect(frankTile).toHaveAttribute('data-connected', 'false', { timeout: 30_000 });
   await e.page.waitForTimeout(3000);
   expect(sentToService2).toEqual([]);
+  await expect(frankTile).toHaveAttribute('data-connected', 'false');
   expect(wellKnownReads).toBeGreaterThan(0);
   // 読めなかった結果は覚えていないので、つなぎ直すとき (10 秒か 20 秒後) に読み直す。
   // 404 と分かっても送らない
@@ -1005,7 +1016,8 @@ test('call: the microphone goes through RNNoise by default, and back to the brow
   await e.page.reload({ waitUntil: 'domcontentloaded' });
   await e.page.getByTestId('user-setup-dialog').waitFor({ timeout: 5000 }).catch(() => {});
   await dismissDialogs(e.page);
-  await e.page.getByRole('button', { name: new RegExp(ROOM_NAME) }).click({ timeout: 60_000 });
+  // 読み直したのは通話の画面 (入ると開く、#4500)。通話していないので、そこから Matrix の画面へ戻る
+  await backToRoom(e.page, ROOM_NAME);
   await recordMicConstraints(e.page);
   await e.page.getByRole('button', { name: '通話に参加する' }).click({ timeout: 30_000 });
   await expect(mode).toHaveAttribute('data-mode', 'browser', { timeout: 30_000 });
@@ -1025,6 +1037,7 @@ test('call: the microphone goes through RNNoise by default, and back to the brow
   await e.page.unroute(/\.wasm$/);
 
   // オンは残っているので、入り直すと RNNoise を通す
+  await backToRoom(e.page, ROOM_NAME);
   await e.page.getByRole('button', { name: '通話に参加する' }).click({ timeout: 30_000 });
   await expect(mode).toHaveAttribute('data-mode', 'rnnoise', { timeout: 30_000 });
   expect(await lastMicNoiseSuppression(e.page)).toBe(false);
@@ -1211,5 +1224,96 @@ test('login: the homeserver saved in the control panel is used without a restart
     const reset = e.page.getByRole('button', { name: '設定ファイルの値に戻す' });
     if (await reset.isVisible({ timeout: 10_000 }).catch(() => false)) await reset.click();
     await e.ctx.close();
+  }
+});
+
+// --- 通話の画面 (Elythia-Network/elythia#4500)
+
+test('call: the call screen opens on joining, lists the participants, shows who speaks, and mutes the microphone', async ({ browser }) => {
+  const ROOM_NAME = `screen-${Date.now().toString(36)}`;
+  // 単独で流しても動くよう、最初の管理者を作っておく (作成済みなら断られる)
+  const adm = await fetch(`${ELYTHIA_API}/api/admin/accounts/create`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'root', password: PW }) });
+  expect([200, 400, 403]).toContain(adm.status);
+  const erinApi = await mxLogin('erin');
+  const frankApi = await mxLogin('frank');
+  const room = await mx('/_matrix/client/v3/createRoom', { token: erinApi, body: {
+    name: ROOM_NAME, preset: 'private_chat', invite: ['@frank:matrix.test'],
+    power_level_content_override: { events: { 'org.matrix.msc3401.call.member': 0 } },
+  } });
+  expect(room.status).toBe(200);
+  const roomId = room.json.room_id as string;
+  expect((await mx(`/_matrix/client/v3/join/${encodeURIComponent(roomId)}`, { token: frankApi, body: {} })).status).toBe(200);
+
+  const e = await openMatrixTab(browser);
+  const f = await openMatrixTab(browser);
+  try {
+    await loginMatrix(e.page, 'erin');
+    await loginMatrix(f.page, 'frank');
+    for (const t of [e, f]) {
+      await t.page.getByRole('button', { name: new RegExp(ROOM_NAME) }).click({ timeout: 30_000 });
+      // 偽のマイクの音は一定の音で、ノイズ除去はこれを弱める。話している印を見るので外す
+      const sw = t.page.getByTestId('matrix-call-noise-switch');
+      await expect(sw).toBeVisible({ timeout: 30_000 });
+      if (await sw.locator('input').isChecked()) await sw.getByText('マイクのノイズ除去(RNNoise)').click();
+    }
+
+    // 入ると、通話の画面へ移る。参加者には自分が並ぶ
+    await e.page.getByRole('button', { name: '通話を始める' }).click({ timeout: 30_000 });
+    await expect(e.page).toHaveURL(/\/plugin\/matrix\/call$/, { timeout: 30_000 });
+    const screen = (t: MatrixTab) => t.page.getByTestId('matrix-call-screen');
+    const tile = (t: MatrixTab, user: string) => screen(t).locator(`[data-testid="matrix-call-participant"][data-user-id="@${user}:matrix.test"]`);
+    await expect(tile(e, 'erin')).toHaveAttribute('data-self', 'true', { timeout: 30_000 });
+
+    await expect(f.page.getByText('通話に1人が参加しています')).toBeVisible({ timeout: 30_000 });
+    await f.page.getByRole('button', { name: '通話に参加する' }).click();
+    await expect(f.page).toHaveURL(/\/plugin\/matrix\/call$/, { timeout: 30_000 });
+
+    // 互いに、相手が音声につながって並ぶ。2人だけで、自分が先頭
+    for (const [t, other] of [[e, 'frank'], [f, 'erin']] as const) {
+      await expect(tile(t, other)).toHaveAttribute('data-connected', 'true', { timeout: 30_000 });
+      await expect(screen(t).getByTestId('matrix-call-participant')).toHaveCount(2);
+      await expect(screen(t).getByTestId('matrix-call-participant').first()).toHaveAttribute('data-self', 'true');
+      await expect(tile(t, other)).toHaveAttribute('data-muted', 'false');
+    }
+    await expectHearing(e.page, 1);
+
+    // 声を出している相手に、話している印が出る (自分にも)
+    await expect(tile(e, 'frank')).toHaveAttribute('data-speaking', 'true', { timeout: 30_000 });
+    await expect(tile(f, 'erin')).toHaveAttribute('data-speaking', 'true', { timeout: 30_000 });
+    await expect(tile(f, 'frank')).toHaveAttribute('data-speaking', 'true', { timeout: 30_000 });
+
+    // frank がマイクを切ると、erin に声が届かなくなり、切っている印が出る
+    const mute = f.page.getByTestId('matrix-call-mute');
+    await mute.click();
+    await expect(mute).toHaveAttribute('data-muted', 'true', { timeout: 30_000 });
+    await expect(tile(e, 'frank')).toHaveAttribute('data-muted', 'true', { timeout: 30_000 });
+    await expect(tile(e, 'frank')).toHaveAttribute('data-speaking', 'false', { timeout: 30_000 });
+    await expect(tile(f, 'frank')).toHaveAttribute('data-muted', 'true');
+    await expect.poll(async () => {
+      const levels = await remoteLevels(e.page);
+      return levels.length === 1 && levels[0] < 0.005;
+    }, { timeout: 30_000, intervals: [500] }).toBe(true);
+    // トラックは出したまま (切るたびにマイクを開き直さない)
+    await expect(e.page.getByTestId('matrix-call-remote-audio')).toHaveAttribute('data-count', '1');
+    // erin の声は frank に届き続ける
+    await expectHearing(f.page, 1);
+
+    // 戻すと、また届き、印も消える
+    await mute.click();
+    await expect(mute).toHaveAttribute('data-muted', 'false', { timeout: 30_000 });
+    await expect(tile(e, 'frank')).toHaveAttribute('data-muted', 'false', { timeout: 30_000 });
+    await expectHearing(e.page, 1);
+    await expect(tile(e, 'frank')).toHaveAttribute('data-speaking', 'true', { timeout: 30_000 });
+
+    // 退出すると、通話の画面は「通話していません」になる。相手の一覧からも消える
+    await screen(f).getByRole('button', { name: '退出する' }).click();
+    await expect(f.page.getByTestId('matrix-call-idle')).toBeVisible({ timeout: 30_000 });
+    await expect(tile(e, 'frank')).toHaveCount(0, { timeout: 30_000 });
+    await screen(e).getByRole('button', { name: '退出する' }).click();
+    await expect(e.page.getByTestId('matrix-call-idle')).toBeVisible({ timeout: 30_000 });
+
+    for (const t of [e, f]) expect(t.problems, 'no CSP violations or uncaught errors').toEqual([]);
+  } finally {
+    for (const t of [e, f]) await t.ctx.close();
   }
 });
