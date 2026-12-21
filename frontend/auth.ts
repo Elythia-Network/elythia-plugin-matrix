@@ -7,7 +7,7 @@
 
 import { AutoDiscovery, AutoDiscoveryAction, OAuth2, createClient, isValidAuthMetadata } from 'matrix-js-sdk';
 import type { ValidatedAuthMetadata } from 'matrix-js-sdk';
-import { readLoginFlows } from './loginFlows.js';
+import { offeredSsoProviders, readLoginFlows } from './loginFlows.js';
 import type { SsoProvider } from './loginFlows.js';
 import { savePending, savePendingSso, takePending, takePendingSso } from './session.js';
 import type { MatrixSession } from './session.js';
@@ -67,10 +67,11 @@ export type LoginMethods = {
 	oauth: ValidatedAuthMetadata | null;
 	password: boolean;
 	/**
-	 * Legacy SSO (`m.login.sso`), offered only when OAuth is not: the identity
-	 * providers, empty for one button. null when not offered.
-	 * **OAuth があれば出さない。**OAuth の homeserver (MAS) は、
-	 * 古いクライアントのために SSO も出すが、行き先は OAuth と同じログインの画面になる
+	 * Legacy SSO (`m.login.sso`): the identity providers to offer, empty when
+	 * the homeserver names none (one button for its own choice). null when not
+	 * offered. IdP を挙げる SSO は OAuth と並べて出す ({@link offeredSsoProviders})。
+	 * IdP を挙げない SSO は OAuth と並べない。OAuth の homeserver (MAS) が
+	 * 古いクライアントのために出す SSO は、行き先が OAuth と同じログインの画面になるため
 	 */
 	sso: SsoProvider[] | null;
 	/** Which redirect {@link startSsoLogin} uses. */
@@ -87,7 +88,7 @@ export async function getLoginMethods(baseUrl: string): Promise<LoginMethods> {
 		throw new Error(`${baseUrl} は Matrix の homeserver として応答しません`);
 	}
 	const { password, sso, ssoType } = readLoginFlows(flows?.flows);
-	return { oauth, password, sso: oauth == null ? sso : null, ssoType };
+	return { oauth, password, sso: offeredSsoProviders(oauth != null, sso), ssoType };
 }
 
 export function redirectUri(): string {
