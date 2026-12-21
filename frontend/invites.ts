@@ -27,7 +27,7 @@ export type InviteSummary = {
 	name: string;
 	/** Who invited: their display name, else their user ID, else null when unknown. */
 	inviterName: string | null;
-	/** A two-person invite is most likely a DM. */
+	/** An unnamed two-person invite is most likely a DM. A room with its own name is a room, however few members it has. */
 	isDm: boolean;
 };
 
@@ -43,11 +43,12 @@ function cleanName(v: unknown, max: number): string {
 /** Shapes one invited room for display. */
 export function summarizeInvite(input: InviteInput): InviteSummary {
 	const inviterName = cleanName(input.inviterName, MAX_INVITER_NAME_LENGTH) || input.inviterId;
-	const name = cleanName(input.name, MAX_INVITE_ROOM_NAME_LENGTH) || inviterName || input.roomId;
+	const roomName = cleanName(input.name, MAX_INVITE_ROOM_NAME_LENGTH);
+	const name = roomName || inviterName || input.roomId;
 	return {
 		roomId: input.roomId,
 		name,
 		inviterName,
-		isDm: input.inviterId != null && input.memberCount === 2,
+		isDm: roomName === '' && input.inviterId != null && input.memberCount === 2,
 	};
 }

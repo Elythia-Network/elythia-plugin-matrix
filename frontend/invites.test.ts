@@ -16,6 +16,14 @@ test('summarizeInvite shows a named room and its inviter', () => {
 	);
 });
 
+test('summarizeInvite does not call a named room a DM, even with two members', () => {
+	assert.equal(
+		summarizeInvite({ roomId: '!r:example', name: 'お茶の間', inviterId: '@alice:example', inviterName: 'Alice', memberCount: 2 }).isDm,
+		false,
+		'a named two-person room is a room, not a DM',
+	);
+});
+
 test('summarizeInvite names an unnamed room after the inviter, and guesses a DM from two members', () => {
 	assert.deepEqual(
 		summarizeInvite({ roomId: '!d:example', name: '', inviterId: '@bob:example', inviterName: 'Bob', memberCount: 2 }),
