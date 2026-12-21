@@ -975,6 +975,9 @@ async function lastMicNoiseSuppression(page: Page): Promise<unknown> {
 
 test('call: the microphone goes through RNNoise by default, and back to the browser noise suppression when turned off', async ({ browser }) => {
   const ROOM_NAME = `noise-${Date.now().toString(36)}`;
+  // 単独で流しても動くよう、最初の管理者を作っておく (作成済みなら断られる)
+  const adm = await fetch(`${ELYTHIA_API}/api/admin/accounts/create`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'root', password: PW }) });
+  expect([200, 400, 403]).toContain(adm.status);
   const erinApi = await mxLogin('erin');
   const frankApi = await mxLogin('frank');
   const room = await mx('/_matrix/client/v3/createRoom', { token: erinApi, body: {
@@ -1006,6 +1009,9 @@ test('call: the microphone goes through RNNoise by default, and back to the brow
   expect(await lastMicNoiseSuppression(e.page)).toBe(false);
   expect(wasm.length).toBe(1);
   await expectHearing(f.page, 1);
+  // RNNoise を通した声でも、話している印が出る (通話の画面のテストは RNNoise を切って見る、#4508)
+  await expect(f.page.getByTestId('matrix-call-screen').locator('[data-testid="matrix-call-participant"][data-user-id="@erin:matrix.test"]'))
+    .toHaveAttribute('data-speaking', 'true', { timeout: 30_000 });
 
   // オフにすると、ブラウザ標準のノイズ除去で開き直す。声は届き続ける
   const sw = e.page.getByTestId('matrix-call-noise-switch').getByText('マイクのノイズ除去(RNNoise)');
@@ -1254,10 +1260,13 @@ test('call: the call screen opens on joining, lists the participants, shows who 
     await loginMatrix(f.page, 'frank');
     for (const t of [e, f]) {
       await t.page.getByRole('button', { name: new RegExp(ROOM_NAME) }).click({ timeout: 30_000 });
-      // 偽のマイクの音は一定の音で、ノイズ除去はこれを弱める。話している印を見るので外す
+      // 話している印を、RNNoise の効き具合に左右させないよう切っておく (RNNoise を通した声が
+      // 届くことは、RNNoise のテストで見る)。既定はオン。MkSwitch の状態は、つまみ
+      // (switch-toggle) の data-checked に出る (中の input は状態を持たない、#4508)
       const sw = t.page.getByTestId('matrix-call-noise-switch');
-      await expect(sw).toBeVisible({ timeout: 30_000 });
-      if (await sw.locator('input').isChecked()) await sw.getByText('マイクのノイズ除去(RNNoise)').click();
+      await expect(sw.getByTestId('switch-toggle')).toHaveAttribute('data-checked', 'true', { timeout: 30_000 });
+      await sw.getByText('マイクのノイズ除去(RNNoise)').click();
+      await expect(sw.getByTestId('switch-toggle')).toHaveAttribute('data-checked', 'false');
     }
 
     // 入ると、通話の画面へ移る。参加者には自分が並ぶ
@@ -1266,10 +1275,13 @@ test('call: the call screen opens on joining, lists the participants, shows who 
     const screen = (t: MatrixTab) => t.page.getByTestId('matrix-call-screen');
     const tile = (t: MatrixTab, user: string) => screen(t).locator(`[data-testid="matrix-call-participant"][data-user-id="@${user}:matrix.test"]`);
     await expect(tile(e, 'erin')).toHaveAttribute('data-self', 'true', { timeout: 30_000 });
+    // 切ったので、ブラウザ標準のノイズ除去でマイクを開いている
+    await expect(screen(e).getByTestId('matrix-call-noise')).toHaveAttribute('data-mode', 'browser', { timeout: 30_000 });
 
     await expect(f.page.getByText('通話に1人が参加しています')).toBeVisible({ timeout: 30_000 });
     await f.page.getByRole('button', { name: '通話に参加する' }).click();
     await expect(f.page).toHaveURL(/\/plugin\/matrix\/call$/, { timeout: 30_000 });
+    await expect(screen(f).getByTestId('matrix-call-noise')).toHaveAttribute('data-mode', 'browser', { timeout: 30_000 });
 
     // 互いに、相手が音声につながって並ぶ。2人だけで、自分が先頭
     for (const [t, other] of [[e, 'frank'], [f, 'erin']] as const) {
