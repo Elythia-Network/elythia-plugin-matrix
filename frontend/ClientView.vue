@@ -12,8 +12,22 @@ SPDX-License-Identifier: AGPL-3.0-only
 		</div>
 		<SecurityPanel :client="client" :refresh="securityTick" @verifyOwnDevice="verifyOwnDevice"/>
 		<div v-if="verifyError !== ''" :class="$style.error">{{ verifyError }}</div>
+		<div v-if="prepared && inviteList.length > 0" :class="$style.inviteSection">
+			<div :class="$style.inviteHeading">招待 ({{ inviteList.length }})</div>
+			<div v-for="entry in inviteList" :key="entry.room.roomId" :class="$style.inviteItem">
+				<div :class="$style.inviteMeta">
+					<span :class="$style.roomName">{{ entry.summary.name }}</span>
+					<span v-if="entry.summary.inviterName != null" :class="$style.inviter">{{ entry.summary.inviterName }} さんからの招待<template v-if="entry.summary.isDm"> (DM)</template></span>
+				</div>
+				<div :class="$style.inviteActions">
+					<MkButton small primary :disabled="inviteBusy != null" @click="acceptInvite(entry.room)">参加する</MkButton>
+					<MkButton small :disabled="inviteBusy != null" @click="declineInvite(entry.room)">断る</MkButton>
+				</div>
+			</div>
+			<div v-if="inviteError !== ''" :class="$style.error">{{ inviteError }}</div>
+		</div>
 		<MkLoading v-if="!prepared"/>
-		<div v-else-if="rooms.length === 0" :class="$style.empty">参加しているルームはありません。</div>
+		<div v-else-if="rooms.length === 0 && inviteList.length === 0" :class="$style.empty">参加しているルームはありません。</div>
 		<button
 			v-for="room in rooms"
 			:key="room.roomId"
@@ -31,7 +45,14 @@ SPDX-License-Identifier: AGPL-3.0-only
 		<div :class="$style.roomHeader">
 			<button class="_button" :class="$style.back" @click="selectedId = null"><i class="ti ti-arrow-left"></i></button>
 			<span :class="$style.roomName">{{ selected.name }}</span>
+			<template v-if="leaveConfirmId === selected.roomId">
+				<span :class="$style.leaveConfirm">退出しますか?</span>
+				<MkButton small danger :disabled="leaving" @click="leaveRoom(selected)">退出する</MkButton>
+				<MkButton small :disabled="leaving" @click="leaveConfirmId = null">やめる</MkButton>
+			</template>
+			<MkButton v-else small @click="leaveConfirmId = selected.roomId">退出する</MkButton>
 		</div>
+		<div v-if="leaveError !== ''" :class="$style.error">{{ leaveError }}</div>
 		<CallPanel :key="selected.roomId" :client="client" :room="selected"/>
 		<div ref="scroller" :class="$style.timeline">
 			<div class="_buttons" :class="$style.more">
@@ -84,6 +105,8 @@ import type { VerificationRequest } from 'matrix-js-sdk/lib/crypto-api/index.js'
 import { MkButton, MkLoading } from '@/plugin-api.js';
 import { parseEncryptedFile } from './attachment.js';
 import type { EncryptedFile } from './attachment.js';
+import { summarizeInvite } from './invites.js';
+import type { InviteSummary } from './invites.js';
 import CallPanel from './CallPanel.vue';
 import { callState } from './callState.js';
 import MxcImage from './MxcImage.vue';
@@ -103,6 +126,12 @@ const emit = defineEmits<{
 const tick = ref(0);
 const prepared = ref(props.client.isInitialSyncComplete());
 const rooms = shallowRef<Room[]>([]);
+const invites = shallowRef<Room[]>([]);
+const inviteBusy = ref<string | null>(null);
+const inviteError = ref('');
+const leaveConfirmId = ref<string | null>(null);
+const leaving = ref(false);
+const leaveError = ref('');
 // 通話中に Matrix の画面へ戻ったら、通話しているルームを開く (Elythia-Network/elythia#4494)
 const selectedId = ref<string | null>(callState.call != null ? callState.roomId : null);
 const draft = ref('');
@@ -143,9 +172,79 @@ async function verifyOwnDevice(): Promise<void> {
 }
 
 function refreshRooms(): void {
-	rooms.value = props.client.getVisibleRooms()
-		.filter(r => r.getMyMembership() === 'join')
-		.sort((a, b) => b.getLastActiveTimestamp() - a.getLastActiveTimestamp());
+	const visible = props.client.getVisibleRooms();
+	const byRecent = (a: Room, b: Room) => b.getLastActiveTimestamp() - a.getLastActiveTimestamp();
+	rooms.value = visible.filter(r => r.getMyMembership() === 'join').sort(byRecent);
+	invites.value = visible.filter(r => r.getMyMembership() === 'invite').sort(byRecent);
+}
+
+// 招待した人は、自分の m.room.member (invite) の送り主。表示名は、その人の
+// メンバー情報があればそこから取る (無ければ summarizeInvite が ID で代える)。
+function inviteSummaryOf(room: Room): InviteSummary {
+	const myId = props.client.getUserId();
+	const inviteEvent = myId == null ? undefined : room.currentState.getStateEvents('m.room.member', myId);
+	const inviterId = inviteEvent?.getSender() ?? null;
+	return summarizeInvite({
+		roomId: room.roomId,
+		name: room.name,
+		inviterId,
+		inviterName: inviterId == null ? null : room.getMember(inviterId)?.name ?? null,
+		memberCount: room.getJoinedMemberCount() + room.getInvitedMemberCount(),
+	});
+}
+
+const inviteList = computed<{ room: Room; summary: InviteSummary }[]>(() => {
+	void tick.value;
+	return invites.value.map(room => ({ room, summary: inviteSummaryOf(room) }));
+});
+
+async function acceptInvite(room: Room): Promise<void> {
+	if (inviteBusy.value != null) return;
+	inviteBusy.value = room.roomId;
+	inviteError.value = '';
+	try {
+		await props.client.joinRoom(room.roomId);
+		selectedId.value = room.roomId;
+	} catch (err) {
+		inviteError.value = `参加できませんでした: ${err instanceof Error ? err.message : String(err)}`;
+	} finally {
+		inviteBusy.value = null;
+		refreshRooms();
+		tick.value++;
+	}
+}
+
+async function declineInvite(room: Room): Promise<void> {
+	if (inviteBusy.value != null) return;
+	inviteBusy.value = room.roomId;
+	inviteError.value = '';
+	try {
+		// 招待を断るのも leave で行う (参加する前のルームを離れる)
+		await props.client.leave(room.roomId);
+	} catch (err) {
+		inviteError.value = `断れませんでした: ${err instanceof Error ? err.message : String(err)}`;
+	} finally {
+		inviteBusy.value = null;
+		refreshRooms();
+		tick.value++;
+	}
+}
+
+async function leaveRoom(room: Room): Promise<void> {
+	if (leaving.value) return;
+	leaving.value = true;
+	leaveError.value = '';
+	try {
+		await props.client.leave(room.roomId);
+		leaveConfirmId.value = null;
+		if (selectedId.value === room.roomId) selectedId.value = null;
+	} catch (err) {
+		leaveError.value = `退出できませんでした: ${err instanceof Error ? err.message : String(err)}`;
+	} finally {
+		leaving.value = false;
+		refreshRooms();
+		tick.value++;
+	}
 }
 
 const selected = computed<Room | null>(() => {
@@ -271,6 +370,8 @@ function onKeydown(ev: KeyboardEvent): void {
 
 watch(selectedId, () => {
 	sendError.value = '';
+	leaveError.value = '';
+	leaveConfirmId.value = null;
 	scrollToBottom();
 });
 
@@ -393,6 +494,56 @@ onBeforeUnmount(() => {
 .empty {
 	padding: 16px 0;
 	opacity: 0.7;
+}
+
+.inviteSection {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	padding: 8px 0;
+	border-bottom: solid 1px var(--MI_THEME-divider);
+	margin-bottom: 8px;
+}
+
+.inviteHeading {
+	font-size: 0.85em;
+	font-weight: bold;
+	opacity: 0.8;
+}
+
+.inviteItem {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	padding: 8px 10px;
+	border-radius: 6px;
+	background: var(--MI_THEME-panel);
+}
+
+.inviteMeta {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	min-width: 0;
+}
+
+.inviter {
+	font-size: 0.85em;
+	opacity: 0.7;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.inviteActions {
+	display: flex;
+	gap: 6px;
+}
+
+.leaveConfirm {
+	font-size: 0.9em;
+	opacity: 0.8;
+	white-space: nowrap;
 }
 
 .roomHeader {
