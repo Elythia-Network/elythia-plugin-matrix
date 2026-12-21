@@ -7,7 +7,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { clearSession, loadNoiseSuppression, loadSession, parseSession, saveNoiseSuppression, saveSession, savePending, savePendingSso, SSO_PENDING_TTL_MS, takePending, takePendingSso } from './session.ts';
+import { clearSession, loadNoiseSuppression, loadRingtone, loadSession, parseSession, saveNoiseSuppression, saveRingtone, saveSession, savePending, savePendingSso, SSO_PENDING_TTL_MS, takePending, takePendingSso } from './session.ts';
 
 function memory(): Storage {
 	const m = new Map<string, string>();
@@ -102,4 +102,18 @@ test('noise suppression is on unless this device turned it off', () => {
 	const broken = { getItem: () => { throw new Error('denied'); }, setItem: () => { throw new Error('denied'); }, removeItem: () => {} };
 	assert.equal(loadNoiseSuppression(broken), true);
 	assert.doesNotThrow(() => saveNoiseSuppression(false, broken));
+});
+
+test('the ringtone is on unless this device turned it off, apart from noise suppression (#4507)', () => {
+	const kv = memory();
+	assert.equal(loadRingtone(kv), true, 'on by default');
+	saveRingtone(false, kv);
+	assert.equal(loadRingtone(kv), false);
+	assert.equal(loadNoiseSuppression(kv), true, 'noise suppression is kept apart');
+	saveRingtone(true, kv);
+	assert.equal(loadRingtone(kv), true);
+	assert.equal(loadRingtone(null), true, 'no storage');
+	const broken = { getItem: () => { throw new Error('denied'); }, setItem: () => { throw new Error('denied'); }, removeItem: () => {} };
+	assert.equal(loadRingtone(broken), true);
+	assert.doesNotThrow(() => saveRingtone(false, broken));
 });

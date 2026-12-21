@@ -176,3 +176,24 @@ export function saveNoiseSuppression(on: boolean, kv: KV | null = storage('local
 		// 保存できないブラウザでは、このタブの間だけ効く
 	}
 }
+
+// 着信音を鳴らすか (#4507)。既定は鳴らす。端末ごとに覚える
+const RINGTONE_KEY = 'elythia-plugin-matrix:ringtone';
+
+/** Whether this browser rings on an incoming call. On unless turned off. */
+export function loadRingtone(kv: KV | null = storage('local')): boolean {
+	try {
+		return kv?.getItem(RINGTONE_KEY) !== 'off';
+	} catch {
+		return true;
+	}
+}
+
+/** Remembers whether this browser rings on an incoming call. */
+export function saveRingtone(on: boolean, kv: KV | null = storage('local')): void {
+	try {
+		kv?.setItem(RINGTONE_KEY, on ? 'on' : 'off');
+	} catch {
+		// 保存できないブラウザでは、このタブの間だけ効く
+	}
+}

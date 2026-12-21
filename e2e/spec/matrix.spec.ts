@@ -1635,3 +1635,156 @@ test('call: starting a call in a direct message rings the other, who can answer 
     for (const t of [e, f]) await t.ctx.close();
   }
 });
+
+// --- カメラの選択と着信音 (Elythia-Network/elythia#4507)
+
+// 着信音が鳴っているか。音を作る (発振器を作った) AudioContext を覚えておき、そのどれかが
+// 動いているかで見る。マイクのメーターも AudioContext を使うが、発振器は作らない
+async function watchRingtone(page: Page) {
+  await page.evaluate(() => {
+    const w = window as unknown as { __ringCtx: AudioContext[] };
+    w.__ringCtx = [];
+    const proto = AudioContext.prototype;
+    const orig = proto.createOscillator;
+    proto.createOscillator = function (this: AudioContext) {
+      if (!w.__ringCtx.includes(this)) w.__ringCtx.push(this);
+      return orig.call(this);
+    };
+  });
+}
+async function ringtoneSounding(page: Page): Promise<boolean> {
+  return page.evaluate(() => (window as unknown as { __ringCtx: AudioContext[] }).__ringCtx.some(c => c.state === 'running'));
+}
+
+// 自分の枠のカメラの映像が、どのカメラのものか
+async function ownCameraDevice(page: Page): Promise<string | null> {
+  return page.evaluate(() => {
+    const v = document.querySelector<HTMLVideoElement>('[data-testid="matrix-call-participant"][data-self="true"] [data-testid="matrix-call-camera"]');
+    const t = (v?.srcObject as MediaStream | null)?.getVideoTracks()[0];
+    return t != null && t.readyState === 'live' ? (t.getSettings().deviceId ?? null) : null;
+  });
+}
+
+test('call: the chosen camera is used and switched during the call, and the ringtone rings only while ringing', async ({ browser }) => {
+  const DM = `cam-${Date.now().toString(36)}`;
+  const adm = await fetch(`${ELYTHIA_API}/api/admin/accounts/create`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'root', password: PW }) });
+  expect([200, 400, 403]).toContain(adm.status);
+  const erinApi = await mxLogin('erin');
+  const frankApi = await mxLogin('frank');
+  const room = await mx('/_matrix/client/v3/createRoom', { token: erinApi, body: {
+    name: DM, preset: 'trusted_private_chat', is_direct: true, invite: ['@frank:matrix.test'],
+  } });
+  expect(room.status).toBe(200);
+  const roomId = room.json.room_id as string;
+  expect((await mx(`/_matrix/client/v3/join/${encodeURIComponent(roomId)}`, { token: frankApi, body: {} })).status).toBe(200);
+  for (const [user, token, other] of [['erin', erinApi, 'frank'], ['frank', frankApi, 'erin']] as const) {
+    const r = await mx(`/_matrix/client/v3/user/${encodeURIComponent(`@${user}:matrix.test`)}/account_data/m.direct`, { method: 'PUT', token, body: { [`@${other}:matrix.test`]: [roomId] } });
+    expect(r.status).toBe(200);
+  }
+
+  const e = await openMatrixTab(browser);
+  const f = await openMatrixTab(browser);
+  try {
+    await loginMatrix(e.page, 'erin');
+    await loginMatrix(f.page, 'frank');
+    for (const t of [e, f]) await closeAboutNotice(t.page);
+    await e.page.getByRole('button', { name: new RegExp(DM) }).click({ timeout: 30_000 });
+    const ringtone = f.page.getByTestId('matrix-ringtone');
+    await expect(ringtone).toHaveAttribute('data-status', 'off');
+    await watchRingtone(f.page);
+
+    // 通話の前にカメラを選び、映像を試せる。名前はカメラを試すと読めるようになる
+    await e.page.getByTestId('matrix-devices-toggle').click();
+    await e.page.getByTestId('matrix-camera-test').click();
+    const preview = e.page.getByTestId('matrix-camera-preview');
+    await expect.poll(() => videoPlaying(preview), { timeout: 30_000, intervals: [500] }).toBe(true);
+    const cam0 = await deviceId(e.page, 'videoinput', 'fake_device_0');
+    // fake_device_1 は送れない形式なので使わない (playwright.config.ts)
+    const cam1 = await deviceId(e.page, 'videoinput', 'fake_device_2');
+    await e.page.getByTestId('matrix-device-camera').selectOption(cam1);
+    // 試している最中に選び直すと、選んだカメラで開き直す
+    await expect.poll(() => preview.evaluate((v: HTMLVideoElement) => (v.srcObject as MediaStream | null)?.getVideoTracks()[0]?.getSettings().deviceId ?? null), { timeout: 30_000 }).toBe(cam1);
+    await e.page.getByTestId('matrix-camera-test').click();
+    await expect(preview).toHaveCount(0);
+
+    // erin が呼ぶと、frank に着信が出て、着信音が鳴る
+    await e.page.getByRole('button', { name: '通話を始める' }).click({ timeout: 30_000 });
+    await expect(e.page).toHaveURL(/\/plugin\/matrix\/call$/, { timeout: 30_000 });
+    const incoming = f.page.getByTestId('matrix-incoming-call');
+    await expect(incoming).toHaveAttribute('data-sender', '@erin:matrix.test', { timeout: 30_000 });
+    await expect(ringtone).toHaveAttribute('data-status', 'playing', { timeout: 10_000 });
+    await expect.poll(() => ringtoneSounding(f.page), { timeout: 10_000 }).toBe(true);
+    // 応答すると止まる (通話の画面へ移り、着信の欄は外れる)
+    await f.page.getByTestId('matrix-incoming-answer').click();
+    await expect(f.page).toHaveURL(/\/plugin\/matrix\/call$/, { timeout: 30_000 });
+    await expect.poll(() => ringtoneSounding(f.page), { timeout: 10_000 }).toBe(false);
+
+    // erin がカメラを使うと、選んだカメラで開き、frank に映像が届く
+    const screen = (t: MatrixTab) => t.page.getByTestId('matrix-call-screen');
+    const tile = (t: MatrixTab, user: string) => screen(t).locator(`[data-testid="matrix-call-participant"][data-user-id="@${user}:matrix.test"]`);
+    await expect(tile(e, 'frank')).toHaveAttribute('data-connected', 'true', { timeout: 30_000 });
+    await e.page.getByTestId('matrix-call-camera-toggle').click();
+    await expect.poll(() => ownCameraDevice(e.page), { timeout: 30_000 }).toBe(cam1);
+    await expect.poll(() => videoPlaying(tile(f, 'erin').getByTestId('matrix-call-camera')), { timeout: 30_000, intervals: [500] }).toBe(true);
+    await expect(screen(e).getByTestId('matrix-device-camera-missing')).toHaveCount(0);
+
+    // 通話の途中で選び直すと、そのカメラで開き直す。相手には映像が届き続ける
+    await screen(e).getByTestId('matrix-device-camera').selectOption(cam0);
+    await expect.poll(() => ownCameraDevice(e.page), { timeout: 30_000 }).toBe(cam0);
+    await expect.poll(() => videoPlaying(tile(f, 'erin').getByTestId('matrix-call-camera')), { timeout: 30_000, intervals: [500] }).toBe(true);
+    // 止めている間に選び直すと、次に使うときは選び直したカメラで開く (止めるときは取り下げて
+    // カメラも閉じるので、前のカメラで開き直さない)
+    const camToggle = e.page.getByTestId('matrix-call-camera-toggle');
+    await camToggle.click();
+    await expect(camToggle).toHaveAttribute('data-on', 'false', { timeout: 30_000 });
+    await expect(tile(f, 'erin')).toHaveAttribute('data-camera', 'false', { timeout: 30_000 });
+    await screen(e).getByTestId('matrix-device-camera').selectOption(cam1);
+    await camToggle.click();
+    await expect.poll(() => ownCameraDevice(e.page), { timeout: 30_000 }).toBe(cam1);
+    await expect(tile(f, 'erin')).toHaveAttribute('data-camera', 'true', { timeout: 30_000 });
+    await expect.poll(() => videoPlaying(tile(f, 'erin').getByTestId('matrix-call-camera')), { timeout: 30_000, intervals: [500] }).toBe(true);
+
+    // 2 人とも退出する
+    for (const t of [f, e]) {
+      await screen(t).getByRole('button', { name: '退出する' }).click();
+      await expect(t.page.getByTestId('matrix-call-idle')).toBeVisible({ timeout: 30_000 });
+    }
+    await backToRoom(f.page, DM);
+
+    // Matrix の画面に居たまま拒否しても、着信音は止まる (画面を移らないので、呼び出しが
+    // 終わったことで止める)
+    await watchRingtone(f.page);
+    await backToRoom(e.page, DM);
+    await e.page.getByRole('button', { name: '通話を始める' }).click({ timeout: 30_000 });
+    await expect(incoming).toHaveAttribute('data-sender', '@erin:matrix.test', { timeout: 30_000 });
+    await expect.poll(() => ringtoneSounding(f.page), { timeout: 10_000 }).toBe(true);
+    await f.page.getByTestId('matrix-incoming-decline').click();
+    await expect(incoming).toHaveCount(0, { timeout: 10_000 });
+    await expect.poll(() => ringtoneSounding(f.page), { timeout: 10_000 }).toBe(false);
+    await expect(f.page.getByTestId('matrix-ringtone')).toHaveAttribute('data-status', 'off');
+    await expect(e.page.getByTestId('matrix-call-idle')).toBeVisible({ timeout: 30_000 });
+
+    // frank は着信音を切っておく
+    await f.page.getByTestId('matrix-devices-toggle').click({ timeout: 30_000 });
+    // MkSwitch の状態は、つまみ (switch-toggle) の data-checked に出る (中の input は持たない)
+    const sw = f.page.getByTestId('matrix-ringtone-switch');
+    await expect(sw.getByTestId('switch-toggle')).toHaveAttribute('data-checked', 'true');
+    await sw.getByText('着信音を鳴らす').click();
+    await expect(sw.getByTestId('switch-toggle')).toHaveAttribute('data-checked', 'false');
+
+    // 着信音を切っていると、呼び出しは出るが鳴らない
+    await backToRoom(e.page, DM);
+    await e.page.getByRole('button', { name: '通話を始める' }).click({ timeout: 30_000 });
+    await expect(incoming).toHaveAttribute('data-sender', '@erin:matrix.test', { timeout: 30_000 });
+    await f.page.waitForTimeout(2000);
+    await expect(f.page.getByTestId('matrix-ringtone')).toHaveAttribute('data-status', 'off');
+    expect(await ringtoneSounding(f.page)).toBe(false);
+    await f.page.getByTestId('matrix-incoming-decline').click();
+    await expect(incoming).toHaveCount(0, { timeout: 10_000 });
+    await expect(e.page.getByTestId('matrix-call-idle')).toBeVisible({ timeout: 30_000 });
+
+    for (const t of [e, f]) expect(t.problems, 'no CSP violations or uncaught errors').toEqual([]);
+  } finally {
+    for (const t of [e, f]) await t.ctx.close();
+  }
+});

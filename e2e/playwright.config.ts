@@ -52,7 +52,10 @@ export default defineConfig({
 				'--host-resolver-rules=MAP elythia.test 127.0.0.1:18443, MAP matrix.test 127.0.0.1:18443, MAP livekit.test 127.0.0.1:18443, MAP lk-jwt.test 127.0.0.1:18443, MAP livekit2.test 127.0.0.1:18443, MAP lk-jwt2.test 127.0.0.1:18443',
 				// 通話 (Elythia-Network/elythia#4488): 許可のダイアログを出さず、偽のマイクを使う
 				'--use-fake-ui-for-media-stream',
-				'--use-fake-device-for-media-stream',
+				// カメラを 3 台にする (#4507、カメラの切り替えを試す)。マイクとスピーカーの数は変わらない。
+				// 2 台目 (fake_device_1) は深度カメラの形式 (Y16) で、WebRTC で送れない (実測、フレームが
+				// 1 つも届かない)。切り替えは 1 台目と 3 台目で試す
+				'--use-fake-device-for-media-stream=device-count=3',
 				`--use-file-for-fake-audio-capture=${writeTone()}`,
 				// 相手の声の音量を、操作なしで測るため (AudioContext を止めない)
 				'--autoplay-policy=no-user-gesture-required',
