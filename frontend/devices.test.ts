@@ -176,3 +176,22 @@ test('isMissing is only sure when the list is labeled', () => {
 	assert.equal(isMissing('gone', options, true), true);
 	assert.equal(isMissing('gone', [], false), false);
 });
+
+test('the camera is a device kind of its own: remembered apart from the microphone, and listed with its own name (#4507)', () => {
+	const store = new Map<string, string>();
+	const kv = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) };
+	saveDevice('videoinput', 'cam-2', kv);
+	saveDevice('audioinput', 'mic-1', kv);
+	assert.equal(loadDevice('videoinput', kv), 'cam-2');
+	assert.equal(loadDevice('audioinput', kv), 'mic-1');
+	saveDevice('videoinput', null, kv);
+	assert.equal(loadDevice('videoinput', kv), null);
+	assert.equal(loadDevice('audioinput', kv), 'mic-1');
+
+	const devices = [
+		{ kind: 'videoinput', deviceId: 'c1', label: '' },
+		{ kind: 'audioinput', deviceId: 'm1', label: '' },
+		{ kind: 'videoinput', deviceId: 'c2', label: '' },
+	] as const;
+	assert.deepEqual(deviceOptions(devices, 'videoinput').options, [{ id: 'c1', label: 'カメラ 1' }, { id: 'c2', label: 'カメラ 2' }]);
+});

@@ -6,7 +6,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 <!--
 	通話に使うマイクとスピーカーを選ぶ (Elythia-Network/elythia#4501)。通話の画面と、
 	通話に入る前のルームの欄に置く。マイクの入力の大きさのメーターも出す。通話の中では
-	通話のマイクを、通話の前は「マイクを試す」で開いたマイクを測る。
+	通話のマイクを、通話の前は「マイクを試す」で開いたマイクを測る。カメラの選択と、
+	通話の前に映像を試す欄、着信音のオン・オフもここに置く (#4507)。
 -->
 <template>
 <div :class="$style.root" data-testid="matrix-devices">
@@ -40,19 +41,37 @@ SPDX-License-Identifier: AGPL-3.0-only
 		</div>
 		<MkButton v-if="callState.call == null" small :disabled="callState.busy || previewOpening" data-testid="matrix-mic-test" @click="togglePreview">{{ preview != null ? 'やめる' : 'マイクを試す' }}</MkButton>
 	</div>
+	<label :class="$style.row">
+		<span :class="$style.label"><i class="ti ti-video"></i> カメラ</span>
+		<select :class="$style.select" :value="callState.cameraDevice ?? ''" :disabled="callState.busy || callState.cameraDeviceSwitching || callState.cameraSwitching || cameraOpening" data-testid="matrix-device-camera" @change="onCameraChange">
+			<option value="">ブラウザの既定</option>
+			<option v-for="o in cameras" :key="o.id" :value="o.id">{{ o.label }}</option>
+			<option v-if="callState.cameraDevice != null && !cameras.some(o => o.id === callState.cameraDevice)" :value="callState.cameraDevice">{{ camerasLabeled ? '(見つからないカメラ)' : '(選んだカメラ)' }}</option>
+		</select>
+		<MkButton v-if="callState.call == null" small :disabled="callState.busy || cameraOpening" data-testid="matrix-camera-test" @click="toggleCameraPreview">{{ cameraPreview != null ? 'やめる' : 'カメラを試す' }}</MkButton>
+	</label>
+	<div v-if="cameraMissing || callState.cameraFellBack" :class="$style.warn" data-testid="matrix-device-camera-missing" :data-fell-back="callState.cameraFellBack">選んだカメラが見つからないため、既定のカメラを使っています</div>
+	<div v-if="cameraPreview != null" :class="$style.preview">
+		<VideoView :track="cameraPreview.getVideoTracks()[0]" mirror data-testid="matrix-camera-preview"/>
+	</div>
+	<MkSwitch :modelValue="callState.ringtone" data-testid="matrix-ringtone-switch" @update:modelValue="setRingtone">着信音を鳴らす</MkSwitch>
 	<div v-if="message !== ''" :class="$style.warn">{{ message }}</div>
 </div>
 </template>
 
 <script lang="ts" setup>
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from 'vue';
-import { MkButton } from '@/plugin-api.js';
-import { callState, setMicDevice, setSpeakerDevice } from './callState.js';
+import { MkButton, MkSwitch } from '@/plugin-api.js';
+import { callState, setCameraDevice, setMicDevice, setRingtone, setSpeakerDevice } from './callState.js';
 import { deviceConstraint, deviceOptions, isMissing, openWithFallback } from './devices.js';
 import type { DeviceOption } from './devices.js';
+import VideoView from './VideoView.vue';
 
 const mics = shallowRef<DeviceOption[]>([]);
 const speakers = shallowRef<DeviceOption[]>([]);
+const cameras = shallowRef<DeviceOption[]>([]);
+// カメラの名前が読めるか (カメラの許可があるか)。マイクの許可とは別
+const camerasLabeled = ref(true);
 // 名前が読めるか (マイクの許可があるか)。読めない間は、無いとは言わない
 const labeled = ref(true);
 const message = ref('');
@@ -67,6 +86,7 @@ const sinkSupported = typeof HTMLMediaElement !== 'undefined' && 'setSinkId' in 
 
 const micMissing = computed(() => isMissing(callState.micDevice, mics.value, labeled.value));
 const speakerMissing = computed(() => isMissing(callState.speakerDevice, speakers.value, labeled.value));
+const cameraMissing = computed(() => isMissing(callState.cameraDevice, cameras.value, camerasLabeled.value));
 
 async function refresh(): Promise<void> {
 	if (navigator.mediaDevices?.enumerateDevices == null) {
@@ -77,9 +97,12 @@ async function refresh(): Promise<void> {
 		const devices = await navigator.mediaDevices.enumerateDevices();
 		const m = deviceOptions(devices, 'audioinput');
 		const s = deviceOptions(devices, 'audiooutput');
+		const c = deviceOptions(devices, 'videoinput');
 		mics.value = m.options;
 		speakers.value = s.options;
+		cameras.value = c.options;
 		labeled.value = m.labeled;
+		camerasLabeled.value = c.labeled;
 	} catch (err) {
 		console.warn('[matrix] could not list the devices', err);
 		labeled.value = false;
@@ -103,6 +126,58 @@ function onMicChange(ev: Event): void {
 		// 試している最中なら、選んだマイクで開き直す
 		if (preview.value != null) void startPreview();
 	});
+}
+
+function onCameraChange(ev: Event): void {
+	const v = (ev.target as HTMLSelectElement).value;
+	void setCameraDevice(v === '' ? null : v).then(() => {
+		// 試している最中なら、選んだカメラで開き直す
+		if (cameraPreview.value != null) void startCameraPreview();
+	});
+}
+
+// --- 通話の前に映像を試す (#4507)。マイクを試すのと同じく、世代を進めて古い開き直しを閉じる
+
+const cameraPreview = shallowRef<MediaStream | null>(null);
+const cameraOpening = ref(false);
+let cameraSeq = 0;
+
+function stopCameraPreview(): void {
+	cameraSeq++;
+	cameraOpening.value = false;
+	for (const t of cameraPreview.value?.getTracks() ?? []) t.stop();
+	cameraPreview.value = null;
+}
+
+async function startCameraPreview(): Promise<void> {
+	stopCameraPreview();
+	const seq = cameraSeq;
+	cameraOpening.value = true;
+	message.value = '';
+	try {
+		const opened: { stream: MediaStream | null } = { stream: null };
+		await openWithFallback(callState.cameraDevice, async id => {
+			// 通話で送る映像と同じ大きさ (720p) を頼む
+			opened.stream = await navigator.mediaDevices.getUserMedia({ video: { ...deviceConstraint(id), width: { ideal: 1280 }, height: { ideal: 720 } } });
+		});
+		const s = opened.stream;
+		if (s == null) return;
+		if (seq !== cameraSeq || callState.call != null || callState.busy || !shown) {
+			for (const t of s.getTracks()) t.stop();
+			return;
+		}
+		cameraPreview.value = s;
+	} catch (err) {
+		if (seq === cameraSeq) message.value = `カメラを開けませんでした: ${err instanceof Error ? err.message : String(err)}`;
+	} finally {
+		if (seq === cameraSeq) cameraOpening.value = false;
+	}
+	await refresh();
+}
+
+function toggleCameraPreview(): void {
+	if (cameraPreview.value != null) stopCameraPreview();
+	else void startCameraPreview();
 }
 
 function onSpeakerChange(ev: Event): void {
@@ -209,7 +284,10 @@ function togglePreview(): void {
 
 // 通話に入ったら、試しに開いたマイクは閉じる (通話のマイクを測る)
 watch(() => [callState.call, callState.busy] as const, ([call, busy]) => {
-	if (call != null || busy) stopPreview();
+	if (call != null || busy) {
+		stopPreview();
+		stopCameraPreview();
+	}
 });
 
 let shown = false;
@@ -233,6 +311,7 @@ function hide(): void {
 	shown = false;
 	navigator.mediaDevices?.removeEventListener('devicechange', onDeviceChange);
 	stopPreview();
+	stopCameraPreview();
 	stopMeter();
 }
 
@@ -284,6 +363,12 @@ onBeforeUnmount(hide);
 	height: 100%;
 	background: var(--MI_THEME-accent);
 	transition: width 0.1s linear;
+}
+
+.preview {
+	width: 240px;
+	max-width: 100%;
+	aspect-ratio: 16 / 9;
 }
 
 .note {

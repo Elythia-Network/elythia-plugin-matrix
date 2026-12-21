@@ -13,7 +13,7 @@ import type { MatrixClient, Room } from 'matrix-js-sdk';
 import type { ActiveCall, NoiseMode } from './call.js';
 import type { CallParticipant } from './participants.js';
 import { fellBack, loadDevice, saveDevice } from './devices.js';
-import { loadNoiseSuppression, saveNoiseSuppression } from './session.js';
+import { loadNoiseSuppression, loadRingtone, saveNoiseSuppression, saveRingtone } from './session.js';
 import type { CallTransport } from './rtc.js';
 
 export const callState = reactive({
@@ -62,6 +62,16 @@ export const callState = reactive({
 	screenSwitching: false,
 	/** The notification we rang the others with in the current call, to match their declines. */
 	ringEventId: null as string | null,
+	/** The camera chosen on this device, or null for the default (#4507). */
+	cameraDevice: loadDevice('videoinput'),
+	/** The camera that actually opened in the current call, or null while it is off. */
+	cameraOpened: null as string | null,
+	/** Whether the current call opened another camera than the chosen one. */
+	cameraFellBack: false,
+	/** Whether the camera is being switched in the current call. */
+	cameraDeviceSwitching: false,
+	/** Whether to ring when a call notification arrives (kept per device, #4507). */
+	ringtone: loadRingtone(),
 });
 
 // 参加の途中で抜けるよう頼まれた (ログアウトなど)。参加が済んだら、すぐに抜ける
@@ -115,6 +125,9 @@ function reset(): void {
 	callState.cameraSwitching = false;
 	callState.screenSwitching = false;
 	callState.ringEventId = null;
+	callState.cameraOpened = null;
+	callState.cameraFellBack = false;
+	callState.cameraDeviceSwitching = false;
 }
 
 function ended(): void {
@@ -178,12 +191,16 @@ async function join(client: MatrixClient, room: Room, transport: CallTransport, 
 			onRingSent: eventId => {
 				callState.ringEventId = eventId;
 			},
+			onCameraDevice: id => {
+				callState.cameraOpened = id ?? null;
+				callState.cameraFellBack = fellBack(callState.cameraDevice, id);
+			},
 			onDisconnected: reason => {
 				void leaveCall().then(() => {
 					callState.error = reason;
 				});
 			},
-		}, { noiseSuppression: callState.noiseSuppression, micDevice: callState.micDevice, speakerDevice: callState.speakerDevice, noRing });
+		}, { noiseSuppression: callState.noiseSuppression, micDevice: callState.micDevice, speakerDevice: callState.speakerDevice, noRing, cameraDevice: callState.cameraDevice });
 		if (cancelJoin) {
 			callState.noiseMode = null;
 			callState.participants = [];
@@ -353,4 +370,33 @@ export async function setScreenShareEnabled(on: boolean): Promise<void> {
 	} finally {
 		if (callState.call === call) callState.screenSwitching = false;
 	}
+}
+
+/** Chooses the camera for this device, and switches to it in the current call if the camera is on (#4507). */
+export async function setCameraDevice(id: string | null): Promise<void> {
+	const previous = callState.cameraDevice;
+	callState.cameraDevice = id;
+	saveDevice('videoinput', id);
+	const call = callState.call;
+	if (call == null) return;
+	callState.cameraDeviceSwitching = true;
+	try {
+		await call.setCameraDevice(id);
+	} catch (err) {
+		// 前のカメラに戻っている (call.ts)。選んだものも戻し、次に開くときに失敗したものを使わない
+		if (callState.cameraDevice === id) {
+			callState.cameraDevice = previous;
+			saveDevice('videoinput', previous);
+			if (callState.call === call) callState.cameraFellBack = fellBack(previous, callState.cameraOpened ?? undefined);
+		}
+		if (callState.call === call) callState.error = message(err);
+	} finally {
+		if (callState.call === call) callState.cameraDeviceSwitching = false;
+	}
+}
+
+/** Turns the ringtone on or off for this device (#4507). */
+export function setRingtone(on: boolean): void {
+	callState.ringtone = on;
+	saveRingtone(on);
 }

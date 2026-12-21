@@ -17,8 +17,8 @@
 //
 // カメラと画面の共有も、同じ接続で送る (#4492)。DM で通話を始めるときは、相手を呼び出す。
 
-import { BaseKeyProvider, ConnectionState, Room as LiveKitRoom, RoomEvent as LiveKitEvent, Track, TrackEvent, createLocalScreenTracks, createLocalVideoTrack, isE2EESupported } from 'livekit-client';
-import type { AudioCaptureOptions, LocalAudioTrack, LocalTrack, Participant, RemoteTrack } from 'livekit-client';
+import { BaseKeyProvider, ConnectionState, Room as LiveKitRoom, RoomEvent as LiveKitEvent, Track, TrackEvent, VideoPresets, createLocalScreenTracks, createLocalVideoTrack, isE2EESupported } from 'livekit-client';
+import type { AudioCaptureOptions, LocalAudioTrack, LocalTrack, LocalVideoTrack, Participant, RemoteTrack } from 'livekit-client';
 import E2EEWorker from 'livekit-client/e2ee-worker?worker';
 import { MatrixRTCSessionEvent, MembershipManagerEvent, Status } from 'matrix-js-sdk/lib/matrixrtc/index.js';
 import type { CallMembership } from 'matrix-js-sdk/lib/matrixrtc/index.js';
@@ -55,6 +55,8 @@ export type ActiveCall = {
 	microphoneTrack(): MediaStreamTrack | null;
 	/** Turns the camera on or off (#4492). */
 	setCameraEnabled(on: boolean): Promise<void>;
+	/** Opens another camera (null: the browser's default) if the camera is on, and uses it from now on (#4507). */
+	setCameraDevice(deviceId: string | null): Promise<void>;
 	/** Starts or stops sharing the screen. Starting asks the browser which screen to share. */
 	setScreenShareEnabled(on: boolean): Promise<void>;
 };
@@ -68,6 +70,8 @@ export type CallOptions = {
 	speakerDevice?: string | null;
 	/** Never ring the others, e.g. when answering their ring (#4492). */
 	noRing?: boolean;
+	/** The camera to open, or null for the browser's default (#4507). */
+	cameraDevice?: string | null;
 };
 
 export type CallCallbacks = {
@@ -99,6 +103,8 @@ export type CallCallbacks = {
 	onSpeakerFailed?(deviceId: string): void;
 	/** We rang the others; the event id of the notification, to match their declines (#4492). */
 	onRingSent?(eventId: string): void;
+	/** The camera that actually opened (its deviceId), or undefined when the camera is off (#4507). */
+	onCameraDevice?(deviceId: string | undefined): void;
 };
 
 // マイクの取り方。RNNoise を使うときは、ブラウザ標準のノイズ除去を切る (二重にかけると
@@ -682,11 +688,46 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 			for (const t of tracks) pendingVideo.delete(t);
 		}
 	};
-	// カメラを開き直したとき (抜かれた、スマートフォンで前面に戻った) は、トラックが替わる。
-	// 自分の枠が止まったトラックのまま残らないよう、一覧を作り直す
+	// 選んだカメラ (#4507)。開くとき・開き直すときに頼む
+	let cameraDevice = options.cameraDevice ?? null;
+	const cameraTrack = (): LocalVideoTrack | undefined => lk.localParticipant.getTrackPublication(Track.Source.Camera)?.videoTrack;
+	const reportCameraDevice = (): void => {
+		if (leaving) return;
+		callbacks.onCameraDevice?.(cameraTrack()?.mediaStreamTrack.getSettings().deviceId);
+	};
+	// カメラに頼む形。**開き直すときも解像度を頼む。** createLocalVideoTrack は 720p を足すが、
+	// restartTrack は足さず、ブラウザの既定 (Chrome は 640x480) に落ちる
+	const cameraOptions = (id: string | null) => ({ ...deviceConstraint(id), resolution: VideoPresets.h720.resolution });
+	// 選んだカメラで開く。無ければ既定で開き直す (マイクと同じ)
+	const openCamera = async (): Promise<LocalTrack[]> => {
+		const opened: { track: LocalVideoTrack | null } = { track: null };
+		await openWithFallback(cameraDevice, async id => {
+			opened.track = await createLocalVideoTrack(cameraOptions(id));
+		});
+		return opened.track == null ? [] : [opened.track];
+	};
+	// **LiveKit が自分でカメラを止めた (mute) ら、取り下げて状態をそろえる。** 選んだカメラが
+	// 抜かれると、LiveKit は同じカメラで開き直そうとして失敗し、mute で終える。こちらは
+	// カメラを mute しない (止めるときは取り下げる) ので、mute のまま残ると「止まっている」と
+	// 出しつつ出版が残り、使い直そうとしても「すでに出しています」で断られる
+	const onCameraMuted = (): void => {
+		const t = cameraTrack();
+		if (leaving || t == null || !t.isMuted) return;
+		void lk.localParticipant.unpublishTrack(t).catch(() => {}).finally(() => {
+			reportParticipants();
+			reportCameraDevice();
+		});
+	};
+	// カメラを開き直したとき (抜かれた、スマートフォンで前面に戻った、選び直した) は、トラックが
+	// 替わる。自分の枠が止まったトラックのまま残らないよう、一覧を作り直す
+	const onVideoRestarted = (): void => {
+		reportParticipants();
+		reportCameraDevice();
+	};
 	lk.on(LiveKitEvent.LocalTrackPublished, pub => {
 		// つなぎ直すと、同じトラックを出し直して、この知らせがまた来る。重ねて付けない
-		if (pub.kind === Track.Kind.Video) pub.track?.off(TrackEvent.Restarted, reportParticipants).on(TrackEvent.Restarted, reportParticipants);
+		if (pub.kind === Track.Kind.Video) pub.track?.off(TrackEvent.Restarted, onVideoRestarted).on(TrackEvent.Restarted, onVideoRestarted);
+		if (pub.source === Track.Source.Camera) pub.track?.off(TrackEvent.Muted, onCameraMuted).on(TrackEvent.Muted, onCameraMuted);
 	});
 
 	let noiseMode: NoiseMode = 'browser';
@@ -899,27 +940,57 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 			}
 			reportParticipants();
 		},
-		// カメラは既定のものを開く。開けなかった (拒否された、無い) ときは理由を伝える。
-		// 止めるときは出したまま切る (mute。LiveKit がカメラも止める)。戻すときは、出して
-		// いればそれを開き直し、無ければ新しく出す
+		// カメラは選んだもの (無ければ既定) を開く。開けなかった (拒否された、無い) ときは理由を
+		// 伝える。**止めるときは取り下げる** (unpublish。LiveKit がカメラも止める)。出したまま切る
+		// (mute) と、戻すときに LiveKit が前のカメラで開き直し、その間に選び直したカメラを使えない
 		async setCameraEnabled(on: boolean) {
 			if (leaving) return;
 			try {
-				if (on) assertConnected();
-				const pub = lk.localParticipant.getTrackPublication(Track.Source.Camera);
-				if (!on) await pub?.mute();
-				else if (pub?.track != null) {
-					await pub.unmute();
-					// 開き直している間に抜けた。切断の後は出したものの一覧が空になるので、
-					// 手元の publication から止める
-					if (leaving) pub.track?.stop();
-				} else await publishVideo(async () => [await createLocalVideoTrack()]);
+				if (on) {
+					assertConnected();
+					// LiveKit が止めたまま残した出版があれば、先に取り下げる (onCameraMuted と同じ理由)
+					const left = cameraTrack();
+					if (left != null) await lk.localParticipant.unpublishTrack(left);
+					await publishVideo(openCamera);
+				} else {
+					const track = cameraTrack();
+					if (track != null) await lk.localParticipant.unpublishTrack(track);
+				}
 			} catch (err) {
 				if (err instanceof LeftCallError) return;
 				throw new Error(`${on ? 'カメラを使えませんでした' : 'カメラを止められませんでした'}: ${err instanceof Error ? err.message : String(err)}`);
 			} finally {
 				reportParticipants();
+				reportCameraDevice();
 			}
+		},
+		// カメラを使っていれば、選んだカメラで開き直す。開けなければ前のカメラに戻す (マイクと同じ)
+		async setCameraDevice(deviceId: string | null) {
+			const previous = cameraDevice;
+			cameraDevice = deviceId;
+			const track = cameraTrack();
+			if (leaving || track == null) return;
+			// 待っている間に抜けた、カメラを止めた (取り下げて止めた) か。**止めたトラックは開き直さない。**
+			// LiveKit の restart は止めた印を外して開くので、開くと誰も止めないカメラが残る。
+			// 出版の一覧では見ない: 完全につなぎ直すとき、LiveKit は止めずに取り下げて出し直すので、
+			// その間に止めると、出し直したカメラが止まったまま送られる
+			const gone = (): boolean => leaving || track.isStopped;
+			const restart = (id: string | null): Promise<void> => {
+				if (gone()) return Promise.reject(new LeftCallError());
+				return track.restartTrack(cameraOptions(id));
+			};
+			try {
+				await openWithFallback(deviceId, restart);
+			} catch (err) {
+				if (err instanceof LeftCallError || gone()) return;
+				cameraDevice = previous;
+				await openWithFallback(previous, restart).catch(() => {});
+				throw new Error(`カメラを切り替えられませんでした: ${err instanceof Error ? err.message : String(err)}`);
+			} finally {
+				// 取り下げて止めたものは、LiveKit の restart が終わりに止める
+				if (leaving) track.stop();
+			}
+			reportCameraDevice();
 		},
 		// 画面の音は送らない (マイクと二重になり、相手に自分の声が返ることがある)。
 		// ブラウザの「共有を停止」で止めたときは、LiveKit が外して知らせる

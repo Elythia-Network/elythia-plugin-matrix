@@ -3,15 +3,15 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-// 通話に使うマイクとスピーカーの選択 (Elythia-Network/elythia#4501)。選んだものは端末
-// ごとに覚える。帯 (CallBanner) から callState 経由で読まれるので、SDK を import しない。
+// 通話に使うマイクとスピーカーの選択 (Elythia-Network/elythia#4501)。カメラも同じように
+// 選ぶ (#4507)。選んだものは端末ごとに覚える。帯 (CallBanner) から callState 経由で読まれるので、SDK を import しない。
 //
 // **マイクは exact で頼み、無ければ既定で開き直す。** Chrome は ideal の deviceId を見ず、
 // 既定のマイクを開く (実測、Chrome の偽のデバイス)。exact は、そのマイクが無いと
 // OverconstrainedError で失敗するので、そのときだけ既定で開き直し、戻ったことを出す。
 
 /** The kinds of device the call uses. */
-export type DeviceKind = 'audioinput' | 'audiooutput';
+export type DeviceKind = 'audioinput' | 'audiooutput' | 'videoinput';
 
 /** One choice in a device list. */
 export type DeviceOption = { id: string; label: string };
@@ -21,7 +21,10 @@ type KV = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 const KEYS: Record<DeviceKind, string> = {
 	audioinput: 'elythia-plugin-matrix:mic-device',
 	audiooutput: 'elythia-plugin-matrix:speaker-device',
+	videoinput: 'elythia-plugin-matrix:camera-device',
 };
+
+const NAMES: Record<DeviceKind, string> = { audioinput: 'マイク', audiooutput: 'スピーカー', videoinput: 'カメラ' };
 
 // deviceId の長さの上限。ブラウザが返すのは 64 文字ほど (Chrome は SHA-256 の16進)
 const MAX_ID_LENGTH = 256;
@@ -104,7 +107,7 @@ export function deviceOptions(devices: readonly Pick<MediaDeviceInfo, 'kind' | '
 		seen.add(d.deviceId);
 		// Windows の Chrome は「既定」と「既定の通信デバイス」を別の項目 (default と
 		// communications) で出す。どちらも残す (#4501 の発端は、この2つが違うこと)
-		options.push({ id: d.deviceId, label: d.label !== '' ? d.label : `${kind === 'audioinput' ? 'マイク' : 'スピーカー'} ${options.length + 1}` });
+		options.push({ id: d.deviceId, label: d.label !== '' ? d.label : `${NAMES[kind]} ${options.length + 1}` });
 	}
 	return { options, labeled };
 }
