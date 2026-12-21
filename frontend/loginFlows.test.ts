@@ -7,7 +7,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { MAX_SSO_NAME_LENGTH, MAX_SSO_PROVIDERS, readLoginFlows } from './loginFlows.ts';
+import { MAX_SSO_NAME_LENGTH, MAX_SSO_PROVIDERS, offeredSsoProviders, readLoginFlows } from './loginFlows.ts';
 
 test('readLoginFlows finds password and SSO side by side', () => {
 	assert.deepEqual(readLoginFlows([
@@ -29,6 +29,34 @@ test('readLoginFlows tells when neither is offered, and survives malformed input
 	assert.deepEqual(readLoginFlows([{ type: 'm.login.token' }, null, 'x']), { password: false, sso: null, ssoType: 'sso' });
 	assert.deepEqual(readLoginFlows(undefined), { password: false, sso: null, ssoType: 'sso' });
 	assert.deepEqual(readLoginFlows({ type: 'm.login.password' }), { password: false, sso: null, ssoType: 'sso' }, 'not a list');
+});
+
+test('offeredSsoProviders offers named identity providers also next to OAuth', () => {
+	// Tuwunel の形: OAuth の委任先は homeserver 自身で、SSO の先に外部の IdP がある
+	const { sso } = readLoginFlows([
+		{ type: 'm.login.sso', identity_providers: [{ id: 'fedimtx', name: 'Fediverse' }, { id: 'oidc-b', name: 'B' }] },
+	]);
+	assert.deepEqual(offeredSsoProviders(true, sso), [{ id: 'fedimtx', name: 'Fediverse' }, { id: 'oidc-b', name: 'B' }]);
+});
+
+test('offeredSsoProviders keeps OAuth-only and SSO-only homeservers as they were', () => {
+	assert.equal(offeredSsoProviders(true, null), null, 'no SSO offered');
+	assert.deepEqual(offeredSsoProviders(false, [{ id: 'a', name: 'A' }]), [{ id: 'a', name: 'A' }], 'SSO only');
+	assert.deepEqual(offeredSsoProviders(false, []), [], 'SSO only, no identity provider named: one button');
+	assert.equal(offeredSsoProviders(false, null), null, 'neither offered');
+});
+
+test('offeredSsoProviders does not offer a bare SSO next to OAuth', () => {
+	// IdP を挙げない SSO は、行き先が OAuth と同じログインの画面になる
+	assert.equal(offeredSsoProviders(true, []), null);
+	assert.equal(offeredSsoProviders(true, readLoginFlows([{ type: 'm.login.cas' }]).sso), null, 'CAS names no identity provider either');
+});
+
+test('offeredSsoProviders keeps the caps when SSO is offered next to OAuth', () => {
+	const many = Array.from({ length: 5000 }, (_, i) => ({ id: `idp-${i}`, name: 'x'.repeat(1000) }));
+	const offered = offeredSsoProviders(true, readLoginFlows([{ type: 'm.login.sso', identity_providers: many }]).sso);
+	assert.equal(offered?.length, MAX_SSO_PROVIDERS);
+	assert.equal(offered?.[0].name.length, MAX_SSO_NAME_LENGTH);
 });
 
 test('readLoginFlows caps what a homeserver can make the form draw', () => {

@@ -58,3 +58,17 @@ export function readLoginFlows(flows: unknown): LoginFlows {
 	}
 	return { password, sso, ssoType: sso != null && !hasSso ? 'cas' : 'sso' };
 }
+
+/**
+ * Which of the legacy SSO providers to offer on the login form.
+ *
+ * IdP を挙げる SSO は、OAuth があっても並べて出す。Tuwunel のように OAuth の
+ * 委任先が homeserver 自身で、SSO の先に外部の IdP (fedimtx-bridge など) が
+ * ある場合、SSO を消すとその IdP ではログインできなくなる。
+ * IdP を挙げない SSO は OAuth と並べない。行き先が OAuth と同じログインの
+ * 画面になり、同じ行き先のボタンが2つ並ぶだけになるため。
+ */
+export function offeredSsoProviders(hasOAuth: boolean, sso: SsoProvider[] | null): SsoProvider[] | null {
+	if (!hasOAuth) return sso;
+	return sso != null && sso.length > 0 ? sso : null;
+}

@@ -1073,8 +1073,10 @@ test('login: OAuth and password are offered side by side when the homeserver has
   await e.page.getByPlaceholder('matrix.org').fill('@erin:matrix.test');
   await e.page.getByRole('button', { name: '次へ' }).click();
   await expect(e.page.getByRole('button', { name: 'matrix.testでログインする' })).toBeVisible({ timeout: 20_000 });
-  // パスワードの欄も最初から出ていて、そのまま入れる。SSO のボタンは出さない (OAuth と同じ画面に行くため)
-  await expect(e.page.getByTestId('matrix-login-sso')).toHaveCount(0);
+  // パスワードの欄も最初から出ていて、そのまま入れる。IdP を挙げる SSO のボタンも
+  // 並べて出す (OAuth の委任先が homeserver 自身で、SSO の先に外部の IdP がある場合があるため)
+  await expect(e.page.getByTestId('matrix-login-sso')).toHaveCount(1);
+  await expect(e.page.getByRole('button', { name: 'Test IdPでログインする' })).toBeVisible();
   await e.page.locator('input[autocomplete="username"]').fill('erin');
   await e.page.locator('input[autocomplete="current-password"]').fill(PW);
   await e.page.getByRole('button', { name: 'ログインする', exact: true }).click();
