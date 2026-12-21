@@ -14,18 +14,22 @@
 // transport の SFU へ送り、ほかの参加者の声は、その人の印に書かれた transport の SFU に
 // 受け取るだけの接続を作って聞く。別の homeserver の利用者は、それぞれ自分の
 // homeserver の SFU で話すため。
+//
+// カメラと画面の共有も、同じ接続で送る (#4492)。DM で通話を始めるときは、相手を呼び出す。
 
-import { BaseKeyProvider, Room as LiveKitRoom, RoomEvent as LiveKitEvent, Track, TrackEvent, isE2EESupported } from 'livekit-client';
-import type { AudioCaptureOptions, LocalAudioTrack, RemoteTrack } from 'livekit-client';
+import { BaseKeyProvider, ConnectionState, Room as LiveKitRoom, RoomEvent as LiveKitEvent, Track, TrackEvent, createLocalScreenTracks, createLocalVideoTrack, isE2EESupported } from 'livekit-client';
+import type { AudioCaptureOptions, LocalAudioTrack, LocalTrack, Participant, RemoteTrack } from 'livekit-client';
 import E2EEWorker from 'livekit-client/e2ee-worker?worker';
 import { MatrixRTCSessionEvent, MembershipManagerEvent, Status } from 'matrix-js-sdk/lib/matrixrtc/index.js';
 import type { CallMembership } from 'matrix-js-sdk/lib/matrixrtc/index.js';
 import type { CallMembershipIdentityParts } from 'matrix-js-sdk/lib/matrixrtc/EncryptionManager.js';
+import { EventType } from 'matrix-js-sdk';
 import type { MatrixClient, Room } from 'matrix-js-sdk';
 import { deviceConstraint, isDeviceMissingError, openWithFallback, openableDevice, presentDevices, probeDevice } from './devices.js';
 import { isStaleOwnKey, mayPlayRemoteTrack } from './mediaKeys.js';
 import { findByIdentity, listParticipants } from './participants.js';
 import type { CallParticipant, MediaState } from './participants.js';
+import { directRoomIds } from './ringing.js';
 import { advertisedServicesFor } from './rtc.js';
 import { authKey, chooseAuth, getSfuToken, mayShareOpenId, pickTransport, retryDelay, serverOf, tokenTarget } from './sfu.js';
 import type { CallTransport, SfuAuth } from './sfu.js';
@@ -49,6 +53,10 @@ export type ActiveCall = {
 	setSpeakerDevice(deviceId: string | null): Promise<void>;
 	/** The microphone track as captured, before noise suppression, for the input meter. */
 	microphoneTrack(): MediaStreamTrack | null;
+	/** Turns the camera on or off (#4492). */
+	setCameraEnabled(on: boolean): Promise<void>;
+	/** Starts or stops sharing the screen. Starting asks the browser which screen to share. */
+	setScreenShareEnabled(on: boolean): Promise<void>;
 };
 
 /** How to open the microphone and play the others when joining. */
@@ -58,6 +66,8 @@ export type CallOptions = {
 	micDevice?: string | null;
 	/** The output to play through, or null for the browser's default. */
 	speakerDevice?: string | null;
+	/** Never ring the others, e.g. when answering their ring (#4492). */
+	noRing?: boolean;
 };
 
 export type CallCallbacks = {
@@ -87,6 +97,8 @@ export type CallCallbacks = {
 	onMicDevice?(deviceId: string | undefined): void;
 	/** The output could not be used; the others play through the default output. */
 	onSpeakerFailed?(deviceId: string): void;
+	/** We rang the others; the event id of the notification, to match their declines (#4492). */
+	onRingSent?(eventId: string): void;
 };
 
 // マイクの取り方。RNNoise を使うときは、ブラウザ標準のノイズ除去を切る (二重にかけると
@@ -323,8 +335,9 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 			dropAudio(track);
 			callbacks.onRemoteAudio(audio.size);
 		});
-		// 参加者の一覧に出す、話しているか・マイクを切っているか。自分の分も、自分の接続で届く
-		for (const ev of [LiveKitEvent.Connected, LiveKitEvent.ParticipantConnected, LiveKitEvent.ParticipantDisconnected, LiveKitEvent.TrackPublished, LiveKitEvent.TrackUnpublished, LiveKitEvent.TrackMuted, LiveKitEvent.TrackUnmuted, LiveKitEvent.ActiveSpeakersChanged]) {
+		// 参加者の一覧に出す、話しているか・マイクを切っているか・映像。自分の分も、自分の接続で届く。
+		// 映像は受け取り始めて (subscribed) から出せるので、その知らせでも作り直す
+		for (const ev of [LiveKitEvent.Connected, LiveKitEvent.ParticipantConnected, LiveKitEvent.ParticipantDisconnected, LiveKitEvent.TrackPublished, LiveKitEvent.TrackUnpublished, LiveKitEvent.TrackMuted, LiveKitEvent.TrackUnmuted, LiveKitEvent.ActiveSpeakersChanged, LiveKitEvent.TrackSubscribed, LiveKitEvent.TrackUnsubscribed, LiveKitEvent.LocalTrackPublished, LiveKitEvent.LocalTrackUnpublished]) {
 			r.on(ev, reportParticipants);
 		}
 		return r;
@@ -491,17 +504,26 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 		for (const o of subscribers.values()) if (o.lk != null && o.target === s.target) return o.lk;
 		return null;
 	};
+	// 出す映像。切っている (mute) ものと、まだ受け取っていないものは出さない。
+	// **暗号化した通話では、暗号化していない映像を出さない** (音声と同じ)
+	const videoOf = (p: Participant, source: Track.Source, remote: boolean): MediaStreamTrack | null => {
+		const pub = p.getTrackPublication(source);
+		if (pub?.track == null || pub.isMuted) return null;
+		if (remote && !mayPlayRemoteTrack(encrypted, pub.isEncrypted)) return null;
+		return pub.track.mediaStreamTrack;
+	};
 	const mediaOf = (m: CallMembership): MediaState | null => {
 		const r = roomOf(m);
 		if (r == null) return null;
 		const p = findByIdentity([...m.backendIdentities, m.rtcBackendIdentity], r.remoteParticipants);
 		if (p == null) return null;
 		const mic = p.getTrackPublication(Track.Source.Microphone);
-		return { speaking: p.isSpeaking, muted: mic == null || mic.isMuted };
+		return { speaking: p.isSpeaking, muted: mic == null || mic.isMuted, camera: videoOf(p, Track.Source.Camera, true), screen: videoOf(p, Track.Source.ScreenShare, true) };
 	};
 	participantsOf = (): CallParticipant[] => {
-		const mic = lk.localParticipant.getTrackPublication(Track.Source.Microphone);
-		const selfMedia = { speaking: lk.localParticipant.isSpeaking, muted: mic == null || mic.isMuted };
+		const me = lk.localParticipant;
+		const mic = me.getTrackPublication(Track.Source.Microphone);
+		const selfMedia = { speaking: me.isSpeaking, muted: mic == null || mic.isMuted, camera: videoOf(me, Track.Source.Camera, false), screen: videoOf(me, Track.Source.ScreenShare, false) };
 		return listParticipants(session.memberships, own, selfMedia, mediaOf);
 	};
 
@@ -590,6 +612,9 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 		// 退出を送らせてから、SFU から抜ける (声を止める)
 		disconnectAll();
 	};
+	const onRingSent = (n: { event_id: string }): void => {
+		if (!leaving) callbacks.onRingSent?.(n.event_id);
+	};
 	const onStatus = (_old: Status, status: Status): void => {
 		if (status !== Status.Connected) return;
 		connected = true;
@@ -604,6 +629,7 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 		window.removeEventListener('pagehide', onPageHide);
 		session.off(MembershipManagerEvent.DelayIdChanged, onDelayId);
 		session.off(MembershipManagerEvent.StatusChanged, onStatus);
+		session.off(MatrixRTCSessionEvent.DidSendCallNotification, onRingSent);
 		window.clearTimeout(retryTimer);
 		retryTimer = undefined;
 		const closing = [...subscribers.values()].map(s => {
@@ -612,6 +638,7 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 		});
 		subscribers.clear();
 		for (const track of [...audio.keys()]) dropAudio(track);
+		for (const t of pendingVideo) t.stop();
 		try {
 			await closeRoom(lk);
 		} finally {
@@ -628,6 +655,39 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 		void session.leave(LEAVE_TIMEOUT_MS).catch(() => {});
 		callbacks.onDisconnected('homeserverに通話の参加を知らせられなくなったため、通話を終えました');
 	};
+
+	// 開いて、まだ出し終わっていないカメラと画面。**退出したら、待たずに止める。** LiveKit は
+	// 切断の後に出そうとしたトラックを、つながるのを 15 秒待ってから止めるので、その間
+	// カメラのランプや共有中の表示が残る
+	const pendingVideo = new Set<LocalTrack>();
+	// **つなぎ直している間は出さない。** LiveKit はその間、出しているトラックをいったん外して
+	// 出し直すので、外れている合間に出すと、同じ種類のトラックが 2 本になる
+	const assertConnected = (): void => {
+		if (lk.state !== ConnectionState.Connected) throw new Error('通話のサーバーにつなぎ直しています。少し待ってからやり直してください');
+	};
+	const publishVideo = async (create: () => Promise<LocalTrack[]>): Promise<void> => {
+		const tracks = await create();
+		for (const t of tracks) pendingVideo.add(t);
+		try {
+			if (leaving) throw new LeftCallError();
+			// 開いている間 (許可や画面の選択を待つ間) につなぎ直しが始まったか、同じ種類を出していないか
+			assertConnected();
+			if (tracks.some(t => lk.localParticipant.getTrackPublication(t.source) != null)) throw new Error('すでに出しています');
+			for (const t of tracks) await lk.localParticipant.publishTrack(t);
+			if (leaving) throw new LeftCallError();
+		} catch (err) {
+			for (const t of tracks) t.stop();
+			throw err;
+		} finally {
+			for (const t of tracks) pendingVideo.delete(t);
+		}
+	};
+	// カメラを開き直したとき (抜かれた、スマートフォンで前面に戻った) は、トラックが替わる。
+	// 自分の枠が止まったトラックのまま残らないよう、一覧を作り直す
+	lk.on(LiveKitEvent.LocalTrackPublished, pub => {
+		// つなぎ直すと、同じトラックを出し直して、この知らせがまた来る。重ねて付けない
+		if (pub.kind === Track.Kind.Video) pub.track?.off(TrackEvent.Restarted, reportParticipants).on(TrackEvent.Restarted, reportParticipants);
+	});
 
 	let noiseMode: NoiseMode = 'browser';
 	const micTrack = (): LocalAudioTrack | undefined => lk.localParticipant.getTrackPublication(Track.Source.Microphone)?.audioTrack;
@@ -764,13 +824,20 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 	session.on(MembershipManagerEvent.DelayIdChanged, onDelayId);
 	session.on(MembershipManagerEvent.StatusChanged, onStatus);
 	if (keyProvider != null) session.on(MatrixRTCSessionEvent.EncryptionKeyChanged, onKey);
+	session.on(MatrixRTCSessionEvent.DidSendCallNotification, onRingSent);
 	// 旧形式の transport には livekit_alias も載せる。Ruma を使うクライアントの一部が
 	// まだ求める (Element Call と同じ)
 	// **実際に使った取り方の形を載せる。** homeserver が get_token に対応せず JWT service へ
 	// 切り替えたのに url を載せると、ほかの人は get_token で聞こうとして、聞けない
 	const usable = ownAuth.kind === 'openID' ? { type: transport.type, livekit_service_url: ownAuth.serviceUrl } : transport;
 	const published = usable.livekit_service_url != null ? { livekit_alias: room.roomId, ...usable } : usable;
-	session.join(own, [published], { callIntent: 'm.audio', manageMediaKeys: encrypted, ...DELAYED_LEAVE });
+	// DM で始めるときは、相手を呼び出す (#4492)。グループのルームでは呼ばない (通話を始める
+	// たびに全員を鳴らさない)。SDK は「最初の参加者だったとき」だけ送る (後から入った人は
+	// 呼ばない)。宛先はルーム全体 (m.mentions の room)。Element Call と同じ形にして、相手の
+	// クライアントが読めるようにする
+	// 応答して入るときは呼ばない。応答の途中で相手が切ると、最初の参加者になって呼び返してしまう
+	const ring = options.noRing !== true && directRoomIds(client.getAccountData(EventType.Direct)?.getContent()).has(room.roomId);
+	session.join(own, [published], { callIntent: 'm.audio', manageMediaKeys: encrypted, ...(ring ? { notificationType: 'ring' as const } : {}), ...DELAYED_LEAVE });
 	reconcileSubscribers();
 
 	return {
@@ -831,6 +898,49 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 				reportMicDevice();
 			}
 			reportParticipants();
+		},
+		// カメラは既定のものを開く。開けなかった (拒否された、無い) ときは理由を伝える。
+		// 止めるときは出したまま切る (mute。LiveKit がカメラも止める)。戻すときは、出して
+		// いればそれを開き直し、無ければ新しく出す
+		async setCameraEnabled(on: boolean) {
+			if (leaving) return;
+			try {
+				if (on) assertConnected();
+				const pub = lk.localParticipant.getTrackPublication(Track.Source.Camera);
+				if (!on) await pub?.mute();
+				else if (pub?.track != null) {
+					await pub.unmute();
+					// 開き直している間に抜けた。切断の後は出したものの一覧が空になるので、
+					// 手元の publication から止める
+					if (leaving) pub.track?.stop();
+				} else await publishVideo(async () => [await createLocalVideoTrack()]);
+			} catch (err) {
+				if (err instanceof LeftCallError) return;
+				throw new Error(`${on ? 'カメラを使えませんでした' : 'カメラを止められませんでした'}: ${err instanceof Error ? err.message : String(err)}`);
+			} finally {
+				reportParticipants();
+			}
+		},
+		// 画面の音は送らない (マイクと二重になり、相手に自分の声が返ることがある)。
+		// ブラウザの「共有を停止」で止めたときは、LiveKit が外して知らせる
+		async setScreenShareEnabled(on: boolean) {
+			if (leaving) return;
+			try {
+				if (on) {
+					assertConnected();
+					await publishVideo(() => createLocalScreenTracks({ audio: false }));
+				} else {
+					await lk.localParticipant.setScreenShareEnabled(false);
+				}
+			} catch (err) {
+				if (err instanceof LeftCallError) return;
+				// 選ぶ画面で取り消した。失敗ではないので、何も出さない。OS が画面の収録を許して
+				// いない (macOS の「画面収録」など、Chrome は message に system を含める) ときは伝える
+				if (on && err instanceof Error && err.name === 'NotAllowedError' && !/system/i.test(err.message)) return;
+				throw new Error(`${on ? '画面を共有できませんでした' : '画面の共有を止められませんでした'}: ${err instanceof Error ? err.message : String(err)}`);
+			} finally {
+				reportParticipants();
+			}
 		},
 		// **SFU を先に切る。** 印を消すのを待つと、homeserver が遅いあいだマイクが流れ続ける
 		async leave() {

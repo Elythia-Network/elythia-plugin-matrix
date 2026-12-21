@@ -65,3 +65,21 @@ test('findByIdentity finds a participant by any of the identities, in order', ()
 	assert.equal(findByIdentity(['missing'], participants), null);
 	assert.equal(findByIdentity([], participants), null);
 });
+
+test('listParticipants carries the camera and the shared screen, and none for devices not connected', () => {
+	// node には MediaStreamTrack が無いので、見分けられる値で代える
+	const cam = { id: 'cam' } as unknown as MediaStreamTrack;
+	const scr = { id: 'scr' } as unknown as MediaStreamTrack;
+	const own = { id: 'own' } as unknown as MediaStreamTrack;
+	const members = [{ userId: '@v:b.example', deviceId: 'V' }, { userId: '@q:b.example', deviceId: 'Q' }, { userId: '@n:b.example', deviceId: 'N' }];
+	const media = (m: { deviceId: string }) => {
+		if (m.deviceId === 'V') return { speaking: false, muted: false, camera: cam, screen: scr };
+		if (m.deviceId === 'Q') return { speaking: false, muted: false };
+		return null;
+	};
+	const [me, v, q, n] = listParticipants(members, self, { speaking: false, muted: false, camera: own }, media);
+	assert.deepEqual([me.camera, me.screen], [own, null]);
+	assert.deepEqual([v.camera, v.screen], [cam, scr]);
+	assert.deepEqual([q.camera, q.screen], [null, null]);
+	assert.deepEqual([n.camera, n.screen], [null, null]);
+});

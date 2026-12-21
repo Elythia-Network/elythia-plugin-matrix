@@ -6,7 +6,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 <!--
 	通話の画面 (Elythia-Network/elythia#4500)。参加者を並べ、話している人とマイクを切って
 	いる人に印を付ける。マイクを切る・戻す、退出、ノイズ除去もここで行う。
-	**参加者の枠には、後から映像を置ける (#4492)。** 今はアイコンを置いている。
+	参加者の枠には、カメラが付いていれば映像を、無ければアイコンを置く。画面の共有は、
+	参加者の枠とは別の、大きな枠に出す (#4492)。
 -->
 <template>
 <PageWithHeader>
@@ -21,6 +22,21 @@ SPDX-License-Identifier: AGPL-3.0-only
 			<div v-if="callState.probablyLeft" :class="$style.error" data-testid="matrix-call-probably-left">homeserverとつながらないため、ほかの人からは退出したように見えています</div>
 			<div v-if="callState.delayedLeave === false" :class="$style.muted" data-testid="matrix-call-no-delayed-leave">このhomeserverは退出の予約に対応していません。回線が切れたりブラウザが落ちたりすると、通話中のまま残ることがあります</div>
 
+			<div v-if="sharing.length > 0" :class="$style.shares">
+				<div
+					v-for="p in sharing"
+					:key="`${p.userId}\n${p.deviceId}`"
+					:class="$style.share"
+					data-testid="matrix-call-screen-share"
+					:data-user-id="p.userId"
+					:data-device-id="p.deviceId"
+					:data-self="p.self || undefined"
+				>
+					<VideoView :track="p.screen!" :class="$style.shareVideo"/>
+					<div :class="$style.label"><i class="ti ti-screen-share"></i> <span :class="$style.name">{{ nameOf(p.userId) }}{{ p.self ? ' (このブラウザ)' : '' }}の画面</span></div>
+				</div>
+			</div>
+
 			<div :class="$style.tiles" data-testid="matrix-call-participants">
 				<div
 					v-for="p in callState.participants"
@@ -33,10 +49,11 @@ SPDX-License-Identifier: AGPL-3.0-only
 					:data-speaking="p.speaking"
 					:data-muted="p.connected ? p.muted : undefined"
 					:data-connected="p.connected"
+					:data-camera="p.camera != null"
 				>
-					<!-- 映像を足すときは、この枠の中に置く -->
 					<div :class="$style.media">
-						<div :class="$style.avatar">
+						<VideoView v-if="p.camera != null" :track="p.camera" :mirror="p.self" data-testid="matrix-call-camera"/>
+						<div v-else :class="$style.avatar">
 							<MxcImage v-if="currentClient() != null && avatarOf(p.userId) != null" :client="currentClient()!" :mxc="avatarOf(p.userId)!" :alt="nameOf(p.userId)" :width="96" :height="96"/>
 							<span v-else :class="$style.initial">{{ initialOf(p.userId) }}</span>
 						</div>
@@ -59,6 +76,25 @@ SPDX-License-Identifier: AGPL-3.0-only
 				>
 					<i :class="callState.micMuted ? 'ti ti-microphone-off' : 'ti ti-microphone'"></i> {{ callState.micMuted ? 'マイクを戻す' : 'マイクを切る' }}
 				</MkButton>
+				<MkButton
+					:primary="cameraOn()"
+					:disabled="callState.busy || callState.cameraSwitching"
+					data-testid="matrix-call-camera-toggle"
+					:data-on="cameraOn()"
+					@click="setCameraEnabled(!cameraOn())"
+				>
+					<i :class="cameraOn() ? 'ti ti-video' : 'ti ti-video-off'"></i> {{ cameraOn() ? 'カメラを止める' : 'カメラを使う' }}
+				</MkButton>
+				<MkButton
+					v-if="canShareScreen"
+					:primary="screenSharing()"
+					:disabled="callState.busy || callState.screenSwitching"
+					data-testid="matrix-call-screen-toggle"
+					:data-on="screenSharing()"
+					@click="setScreenShareEnabled(!screenSharing())"
+				>
+					<i class="ti ti-screen-share"></i> {{ screenSharing() ? '共有を止める' : '画面を共有する' }}
+				</MkButton>
 				<MkButton danger :disabled="callState.busy" @click="leaveCall">退出する</MkButton>
 				<MkA to="/plugin/matrix" :class="$style.link">チャットに戻る</MkA>
 			</div>
@@ -78,17 +114,23 @@ SPDX-License-Identifier: AGPL-3.0-only
 </template>
 
 <script lang="ts" setup>
-import { onActivated, onBeforeUnmount, onDeactivated, onMounted } from 'vue';
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted } from 'vue';
 import type { MatrixClient } from 'matrix-js-sdk';
 import { MkA, MkButton, MkSwitch, PageWithHeader, definePage } from '@/plugin-api.js';
-import { callState, leaveCall, noiseLabel, setMicrophoneMuted, setNoiseSuppression } from './callState.js';
+import { callState, cameraOn, leaveCall, noiseLabel, screenSharing, setCameraEnabled, setMicrophoneMuted, setNoiseSuppression, setScreenShareEnabled } from './callState.js';
 import { runningClient } from './runtime.js';
 import DeviceSettings from './DeviceSettings.vue';
 import MxcImage from './MxcImage.vue';
+import VideoView from './VideoView.vue';
 
 definePage(() => ({ title: '通話', icon: 'ti ti-phone-call' }));
 
 let active = false;
+
+// 画面を共有している参加者
+const sharing = computed(() => callState.participants.filter(p => p.screen != null));
+// 画面の共有ができるブラウザか (スマートフォンのブラウザの多くは持たない)
+const canShareScreen = typeof navigator !== 'undefined' && typeof navigator.mediaDevices?.getDisplayMedia === 'function';
 
 // 通話中は、通話を続けるために client が動いている。**表示のたびに読む。** 画面を開いた
 // ままログインし直すと、前の client は止まっている
@@ -165,6 +207,26 @@ onBeforeUnmount(deactivate);
 	display: grid;
 	grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
 	gap: 12px;
+}
+
+.shares {
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+}
+
+.share {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	padding: 8px;
+	border-radius: 12px;
+	background: var(--MI_THEME-panel);
+}
+
+.shareVideo {
+	aspect-ratio: 16 / 9;
+	max-height: 70vh;
 }
 
 .tile {

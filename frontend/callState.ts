@@ -56,6 +56,12 @@ export const callState = reactive({
 	speakerFailed: false,
 	/** Whether the microphone is being switched in the current call. */
 	micDeviceSwitching: false,
+	/** Whether the camera is being turned on or off (#4492). */
+	cameraSwitching: false,
+	/** Whether screen sharing is being started or stopped. */
+	screenSwitching: false,
+	/** The notification we rang the others with in the current call, to match their declines. */
+	ringEventId: null as string | null,
 });
 
 // 参加の途中で抜けるよう頼まれた (ログアウトなど)。参加が済んだら、すぐに抜ける
@@ -106,6 +112,9 @@ function reset(): void {
 	callState.micFellBack = false;
 	callState.speakerFailed = false;
 	callState.micDeviceSwitching = false;
+	callState.cameraSwitching = false;
+	callState.screenSwitching = false;
+	callState.ringEventId = null;
 }
 
 function ended(): void {
@@ -119,15 +128,15 @@ function ended(): void {
 }
 
 /** Joins the call of `room`. Only one call per tab; a second join is refused. */
-export function startCall(client: MatrixClient, room: Room, transport: CallTransport): Promise<void> {
+export function startCall(client: MatrixClient, room: Room, transport: CallTransport, opts: { noRing?: boolean } = {}): Promise<void> {
 	if (callState.call != null || callState.busy) return Promise.resolve();
-	joining = join(client, room, transport).finally(() => {
+	joining = join(client, room, transport, opts.noRing === true).finally(() => {
 		joining = null;
 	});
 	return joining;
 }
 
-async function join(client: MatrixClient, room: Room, transport: CallTransport): Promise<void> {
+async function join(client: MatrixClient, room: Room, transport: CallTransport, noRing: boolean): Promise<void> {
 	callState.busy = true;
 	callState.error = '';
 	cancelJoin = false;
@@ -160,17 +169,21 @@ async function join(client: MatrixClient, room: Room, transport: CallTransport):
 				if (callState.speakerDevice === id) callState.speakerFailed = true;
 			},
 			onParticipants: list => {
-				callState.participants = list;
+				// **映像のトラックは reactive にしない。** proxy のままでは MediaStream に入れられない
+				callState.participants = list.map(p => ({ ...p, camera: p.camera == null ? null : markRaw(p.camera), screen: p.screen == null ? null : markRaw(p.screen) }));
 				// **ボタンの表示は、LiveKit の実際の状態に合わせる。** SFU からの遠隔のミュートや、
 				// マイクが抜けたときの LiveKit のミュートでも変わるため
 				callState.micMuted = list.find(p => p.self)?.muted ?? false;
+			},
+			onRingSent: eventId => {
+				callState.ringEventId = eventId;
 			},
 			onDisconnected: reason => {
 				void leaveCall().then(() => {
 					callState.error = reason;
 				});
 			},
-		}, { noiseSuppression: callState.noiseSuppression, micDevice: callState.micDevice, speakerDevice: callState.speakerDevice });
+		}, { noiseSuppression: callState.noiseSuppression, micDevice: callState.micDevice, speakerDevice: callState.speakerDevice, noRing });
 		if (cancelJoin) {
 			callState.noiseMode = null;
 			callState.participants = [];
@@ -286,4 +299,58 @@ export async function setSpeakerDevice(id: string | null): Promise<void> {
 	callState.speakerFailed = false;
 	saveDevice('audiooutput', id);
 	await callState.call?.setSpeakerDevice(id);
+}
+
+/** Whether our camera is on in the current call (#4492). */
+export function cameraOn(): boolean {
+	return callState.participants.find(p => p.self)?.camera != null;
+}
+
+/** Whether we share our screen in the current call. */
+export function screenSharing(): boolean {
+	return callState.participants.find(p => p.self)?.screen != null;
+}
+
+// カメラと画面の共有の失敗で出したメッセージ。やり直して成功したら消す (「つなぎ直して
+// います。少し待ってからやり直してください」が成功の後も残らないように)
+let videoError = '';
+
+function showVideoError(err: unknown): void {
+	videoError = message(err);
+	callState.error = videoError;
+}
+
+function clearVideoError(): void {
+	if (videoError !== '' && callState.error === videoError) callState.error = '';
+	videoError = '';
+}
+
+/** Turns our camera on or off in the current call. */
+export async function setCameraEnabled(on: boolean): Promise<void> {
+	const call = callState.call;
+	if (call == null || callState.cameraSwitching) return;
+	callState.cameraSwitching = true;
+	try {
+		await call.setCameraEnabled(on);
+		if (callState.call === call) clearVideoError();
+	} catch (err) {
+		if (callState.call === call) showVideoError(err);
+	} finally {
+		if (callState.call === call) callState.cameraSwitching = false;
+	}
+}
+
+/** Starts or stops sharing our screen in the current call. */
+export async function setScreenShareEnabled(on: boolean): Promise<void> {
+	const call = callState.call;
+	if (call == null || callState.screenSwitching) return;
+	callState.screenSwitching = true;
+	try {
+		await call.setScreenShareEnabled(on);
+		if (callState.call === call) clearVideoError();
+	} catch (err) {
+		if (callState.call === call) showVideoError(err);
+	} finally {
+		if (callState.call === call) callState.screenSwitching = false;
+	}
 }

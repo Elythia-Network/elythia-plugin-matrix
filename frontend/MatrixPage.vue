@@ -21,7 +21,10 @@ SPDX-License-Identifier: AGPL-3.0-only
 			</div>
 		</div>
 		<MkLoading v-else-if="phase === 'starting' || client == null"/>
-		<ClientView v-else :client="client" @logout="logout"/>
+		<template v-else>
+			<IncomingCall :client="client"/>
+			<ClientView :client="client" @logout="logout"/>
+		</template>
 	</div>
 </PageWithHeader>
 </template>
@@ -36,6 +39,7 @@ import { deleteLocalStores } from './stores.js';
 import type { MatrixSession } from './session.js';
 import LoginForm from './LoginForm.vue';
 import ClientView from './ClientView.vue';
+import IncomingCall from './IncomingCall.vue';
 
 definePage(() => ({ title: 'Matrix', icon: 'ti ti-messages', needWideArea: true }));
 
