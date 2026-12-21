@@ -7,7 +7,7 @@
 // Synapse の準備 (ルーム・相手のメッセージ・画像) は API で行い、画面は alice として操作する。
 
 import { createHmac } from 'node:crypto';
-import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import { expect, test, type Browser, type BrowserContext, type Locator, type Page } from '@playwright/test';
 
 const ELYTHIA = 'https://elythia.test';
 const ELYTHIA_API = 'http://127.0.0.1:18300';
@@ -58,13 +58,16 @@ async function lkAudioTracks(api = LIVEKIT_API): Promise<string[]> {
   for (const p of await lkParticipants(api)) out.push(...p.audio);
   return out;
 }
-/** Everyone connected to the SFU, with how each of their audio tracks is encrypted. */
-async function lkParticipants(api = LIVEKIT_API): Promise<{ room: string; identity: string; audio: string[] }[]> {
-  const out: { room: string; identity: string; audio: string[] }[] = [];
+/** Everyone connected to the SFU, with how each of their audio and video tracks is encrypted. */
+async function lkParticipants(api = LIVEKIT_API): Promise<{ room: string; identity: string; audio: string[]; video: string[] }[]> {
+  const out: { room: string; identity: string; audio: string[]; video: string[] }[] = [];
   const { rooms = [] } = await lk('ListRooms', { roomList: true }, {}, api) as { rooms?: { name: string }[] };
   for (const { name } of rooms) {
     const { participants = [] } = await lk('ListParticipants', { roomAdmin: true, room: name }, { room: name }, api) as { participants?: { identity: string; tracks?: LkTrack[] }[] };
-    for (const p of participants) out.push({ room: name, identity: p.identity, audio: (p.tracks ?? []).filter(t => t.type === 'AUDIO').map(t => t.encryption ?? 'NONE') });
+    for (const p of participants) {
+      const of = (type: string) => (p.tracks ?? []).filter(t => t.type === type).map(t => t.encryption ?? 'NONE');
+      out.push({ room: name, identity: p.identity, audio: of('AUDIO'), video: of('VIDEO') });
+    }
   }
   return out;
 }
@@ -1448,6 +1451,185 @@ test('call: the chosen microphone and speaker are used, switched during the call
     await expectHearing(f.page, 1);
 
     for (const t of [e, f]) await t.page.getByTestId('matrix-call-screen').getByRole('button', { name: '退出する' }).click();
+    for (const t of [e, f]) expect(t.problems, 'no CSP violations or uncaught errors').toEqual([]);
+  } finally {
+    for (const t of [e, f]) await t.ctx.close();
+  }
+});
+
+// --- 映像と画面の共有、DM の呼び出し (Elythia-Network/elythia#4492)
+
+// 映像が流れているか。復号できないフレームは捨てられるので、暗号化した映像を復号できて
+// いなければ、大きさが決まらないか、時間が進まない
+// Elythia の「About」の案内は、しばらくしてから画面の下に出て、通話の画面のボタンを覆う。
+// 出たら、操作の前に閉じる
+async function closeAboutNotice(page: Page) {
+  const ok = page.getByRole('button', { name: 'Got it!' });
+  await page.addLocatorHandler(ok, async () => { await ok.click(); });
+}
+
+async function videoPlaying(video: Locator): Promise<boolean> {
+  return video.evaluate(async (v: HTMLVideoElement) => {
+    if (v.videoWidth === 0) return false;
+    const t0 = v.currentTime;
+    await new Promise(r => setTimeout(r, 700));
+    return v.currentTime > t0;
+  });
+}
+
+test('call: camera and screen share reach everyone in an encrypted group call of three', async ({ browser }) => {
+  const ROOM_NAME = `video-${Date.now().toString(36)}`;
+  const adm = await fetch(`${ELYTHIA_API}/api/admin/accounts/create`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'root', password: PW }) });
+  expect([200, 400, 403]).toContain(adm.status);
+  const erinApi = await mxLogin('erin');
+  const frankApi = await mxLogin('frank');
+  const daveApi = await mxLogin('dave');
+  const room = await mx('/_matrix/client/v3/createRoom', { token: erinApi, body: {
+    name: ROOM_NAME, preset: 'private_chat', invite: ['@frank:matrix.test', '@dave:matrix.test'],
+    initial_state: [{ type: 'm.room.encryption', state_key: '', content: { algorithm: 'm.megolm.v1.aes-sha2' } }],
+    power_level_content_override: { events: { 'org.matrix.msc3401.call.member': 0 } },
+  } });
+  expect(room.status).toBe(200);
+  const roomId = room.json.room_id as string;
+  for (const t of [frankApi, daveApi]) expect((await mx(`/_matrix/client/v3/join/${encodeURIComponent(roomId)}`, { token: t, body: {} })).status).toBe(200);
+
+  const e = await openMatrixTab(browser);
+  const f = await openMatrixTab(browser);
+  const d = await openMatrixTab(browser);
+  try {
+    await loginMatrix(e.page, 'erin');
+    await loginMatrix(f.page, 'frank');
+    await loginMatrix(d.page, 'dave');
+    for (const t of [e, f, d]) await closeAboutNotice(t.page);
+    for (const t of [e, f, d]) await t.page.getByRole('button', { name: new RegExp(ROOM_NAME) }).click({ timeout: 30_000 });
+
+    // 3 人とも通話に入る (グループの通話、#4480 の完了条件)
+    await e.page.getByRole('button', { name: '通話を始める' }).click({ timeout: 30_000 });
+    await expect(e.page).toHaveURL(/\/plugin\/matrix\/call$/, { timeout: 30_000 });
+    for (const [t, n] of [[f, 1], [d, 2]] as const) {
+      await expect(t.page.getByText(`通話に${n}人が参加しています`)).toBeVisible({ timeout: 30_000 });
+      await t.page.getByRole('button', { name: '通話に参加する' }).click();
+      await expect(t.page).toHaveURL(/\/plugin\/matrix\/call$/, { timeout: 30_000 });
+    }
+    const screen = (t: MatrixTab) => t.page.getByTestId('matrix-call-screen');
+    const tile = (t: MatrixTab, user: string) => screen(t).locator(`[data-testid="matrix-call-participant"][data-user-id="@${user}:matrix.test"]`);
+    for (const t of [e, f, d]) {
+      await expect(screen(t).getByTestId('matrix-call-participant')).toHaveCount(3, { timeout: 30_000 });
+      await expect(screen(t).locator('[data-testid="matrix-call-participant"][data-connected="true"]')).toHaveCount(3, { timeout: 30_000 });
+    }
+    await expectHearing(e.page, 2);
+
+    // erin がカメラを使うと、自分の枠と、ほかの 2 人の erin の枠に映像が出る
+    const cam = e.page.getByTestId('matrix-call-camera-toggle');
+    await expect(cam).toHaveAttribute('data-on', 'false');
+    await cam.click();
+    await expect(cam).toHaveAttribute('data-on', 'true', { timeout: 30_000 });
+    for (const t of [e, f, d]) {
+      await expect(tile(t, 'erin')).toHaveAttribute('data-camera', 'true', { timeout: 30_000 });
+      await expect.poll(() => videoPlaying(tile(t, 'erin').getByTestId('matrix-call-camera')), { timeout: 30_000, intervals: [500] }).toBe(true);
+    }
+    // ほかの人の枠には映像が無い
+    await expect(tile(f, 'frank')).toHaveAttribute('data-camera', 'false');
+    await expect(tile(f, 'dave')).toHaveAttribute('data-camera', 'false');
+
+    // frank が画面を共有すると、全員に frank の画面が出る
+    const share = f.page.getByTestId('matrix-call-screen-toggle');
+    await share.click();
+    await expect(share).toHaveAttribute('data-on', 'true', { timeout: 30_000 });
+    for (const t of [e, f, d]) {
+      const s = screen(t).locator('[data-testid="matrix-call-screen-share"][data-user-id="@frank:matrix.test"]');
+      await expect(s).toHaveCount(1, { timeout: 30_000 });
+      await expect.poll(() => videoPlaying(s.locator('video')), { timeout: 30_000, intervals: [500] }).toBe(true);
+    }
+
+    // SFU が中継している映像も暗号化してある (カメラと画面の 2 本)
+    const videos = (await lkParticipants()).flatMap(p => p.video);
+    expect(videos.sort()).toEqual(['GCM', 'GCM']);
+
+    // 止めると、全員の表示から消える
+    await share.click();
+    await cam.click();
+    for (const t of [e, f, d]) {
+      await expect(screen(t).getByTestId('matrix-call-screen-share')).toHaveCount(0, { timeout: 30_000 });
+      await expect(tile(t, 'erin')).toHaveAttribute('data-camera', 'false', { timeout: 30_000 });
+    }
+
+    for (const t of [e, f, d]) await screen(t).getByRole('button', { name: '退出する' }).click();
+    for (const t of [e, f, d]) expect(t.problems, 'no CSP violations or uncaught errors').toEqual([]);
+  } finally {
+    for (const t of [e, f, d]) await t.ctx.close();
+  }
+});
+
+test('call: starting a call in a direct message rings the other, who can answer or decline', async ({ browser }) => {
+  const DM = `ring-${Date.now().toString(36)}`;
+  const adm = await fetch(`${ELYTHIA_API}/api/admin/accounts/create`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'root', password: PW }) });
+  expect([200, 400, 403]).toContain(adm.status);
+  const erinApi = await mxLogin('erin');
+  const frankApi = await mxLogin('frank');
+  // Element と同じ作り方の DM (2 人とも権限 100)。DM であることは、各自の m.direct に書く
+  const room = await mx('/_matrix/client/v3/createRoom', { token: erinApi, body: {
+    name: DM, preset: 'trusted_private_chat', is_direct: true, invite: ['@frank:matrix.test'],
+  } });
+  expect(room.status).toBe(200);
+  const roomId = room.json.room_id as string;
+  expect((await mx(`/_matrix/client/v3/join/${encodeURIComponent(roomId)}`, { token: frankApi, body: {} })).status).toBe(200);
+  for (const [user, token, other] of [['erin', erinApi, 'frank'], ['frank', frankApi, 'erin']] as const) {
+    const r = await mx(`/_matrix/client/v3/user/${encodeURIComponent(`@${user}:matrix.test`)}/account_data/m.direct`, { method: 'PUT', token, body: { [`@${other}:matrix.test`]: [roomId] } });
+    expect(r.status).toBe(200);
+  }
+
+  const e = await openMatrixTab(browser);
+  const f = await openMatrixTab(browser);
+  try {
+    await loginMatrix(e.page, 'erin');
+    await loginMatrix(f.page, 'frank');
+    for (const t of [e, f]) await closeAboutNotice(t.page);
+    await e.page.getByRole('button', { name: new RegExp(DM) }).click({ timeout: 30_000 });
+    const incoming = f.page.getByTestId('matrix-incoming-call');
+    await expect(incoming).toHaveCount(0);
+
+    // erin が始めると、Matrix の画面を開いている frank に着信が出る (ルームを開いていなくても)
+    await e.page.getByRole('button', { name: '通話を始める' }).click({ timeout: 30_000 });
+    await expect(e.page).toHaveURL(/\/plugin\/matrix\/call$/, { timeout: 30_000 });
+    await expect(incoming).toHaveAttribute('data-sender', '@erin:matrix.test', { timeout: 30_000 });
+    await expect(incoming).toHaveAttribute('data-room-id', roomId);
+
+    // 応答すると通話に入り、通話の画面が開く。互いに相手が音声につながる
+    await f.page.getByTestId('matrix-incoming-answer').click();
+    await expect(f.page).toHaveURL(/\/plugin\/matrix\/call$/, { timeout: 30_000 });
+    const screen = (t: MatrixTab) => t.page.getByTestId('matrix-call-screen');
+    const tile = (t: MatrixTab, user: string) => screen(t).locator(`[data-testid="matrix-call-participant"][data-user-id="@${user}:matrix.test"]`);
+    await expect(tile(e, 'frank')).toHaveAttribute('data-connected', 'true', { timeout: 30_000 });
+    await expect(tile(f, 'erin')).toHaveAttribute('data-connected', 'true', { timeout: 30_000 });
+    await expectHearing(f.page, 1);
+
+    // frank だけが退出して Matrix の画面へ戻る (着信は Matrix の画面で受ける)。erin はまだ
+    // 通話にいるが、応答した呼び出しは鳴り直さない (画面を閉じると client を止め、開き直すと
+    // 呼び出しを読み直す)
+    await screen(f).getByRole('button', { name: '退出する' }).click();
+    await expect(f.page.getByTestId('matrix-call-idle')).toBeVisible({ timeout: 30_000 });
+    await f.page.getByTestId('matrix-call-idle').getByRole('link', { name: 'Matrixを開く' }).click();
+    await expect(f.page.getByText('@frank:matrix.test')).toBeVisible({ timeout: 30_000 });
+    await expect(tile(e, 'frank')).toHaveCount(0, { timeout: 30_000 });
+    await f.page.waitForTimeout(3000);
+    await expect(incoming).toHaveCount(0);
+    await screen(e).getByRole('button', { name: '退出する' }).click();
+    await expect(e.page.getByTestId('matrix-call-idle')).toBeVisible({ timeout: 30_000 });
+
+    // もう一度呼ぶ。今度は frank が拒否する。着信は消え、ひとりで待っていた erin の通話は終わる
+    await backToRoom(e.page, DM);
+    await e.page.getByRole('button', { name: '通話を始める' }).click({ timeout: 30_000 });
+    await expect(e.page).toHaveURL(/\/plugin\/matrix\/call$/, { timeout: 30_000 });
+    await expect(incoming).toHaveAttribute('data-sender', '@erin:matrix.test', { timeout: 30_000 });
+    await f.page.getByTestId('matrix-incoming-decline').click();
+    await expect(incoming).toHaveCount(0, { timeout: 10_000 });
+    await expect(e.page.getByTestId('matrix-call-idle')).toBeVisible({ timeout: 30_000 });
+    await expect(screen(e)).toContainText('が通話を拒否しました');
+    // 拒否した呼び出しは、残った参加の印があっても鳴り直さない
+    await f.page.waitForTimeout(3000);
+    await expect(incoming).toHaveCount(0);
+
     for (const t of [e, f]) expect(t.problems, 'no CSP violations or uncaught errors').toEqual([]);
   } finally {
     for (const t of [e, f]) await t.ctx.close();

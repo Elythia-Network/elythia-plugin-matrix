@@ -15,12 +15,15 @@ import { HttpApiEvent } from 'matrix-js-sdk';
 import type { MatrixClient } from 'matrix-js-sdk';
 import { callState, leaveCall, onCallEnded } from './callState.js';
 import { acquireTabLock, logoutMatrixClient, startMatrixClient } from './client.js';
+import { watchRings } from './incoming.js';
 import { clearSession, loadSession } from './session.js';
 import { deleteLocalStores } from './stores.js';
 import type { MatrixSession } from './session.js';
 
 let client: MatrixClient | null = null;
 let release: (() => void) | null = null;
+// 届いた呼び出しの見張りを止める (#4492)
+let unwatchRings: (() => void) | null = null;
 // 起動の途中。2 つ目の起動は、これを待つ (並べて起動すると、タブの排他に自分で当たる)
 let starting: Promise<MatrixClient | 'locked'> | null = null;
 // starting を始めたときの世代。世代が進んだ後の起動は、古い起動に合流しない
@@ -43,6 +46,8 @@ export function runningClient(): MatrixClient | null {
 
 /** Stops the client and releases the tab lock. */
 export function stopClient(): void {
+	unwatchRings?.();
+	unwatchRings = null;
 	client?.stopClient();
 	client = null;
 	release?.();
@@ -84,6 +89,7 @@ export function ensureClient(session: MatrixSession): Promise<MatrixClient | 'lo
 		}
 		client = c;
 		release = r;
+		unwatchRings = watchRings(c);
 		// トークンが失効した (別の端末でログアウトした、更新に失敗したなど)
 		// **今の client からの知らせだけを受ける。** 止めた client が後から 401 を受けて
 		// 出し直すと、その後にログインし直したセッションまで消してしまう
