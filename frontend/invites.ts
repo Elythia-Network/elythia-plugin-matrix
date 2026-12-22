@@ -10,14 +10,21 @@
 /** What the view could read from an invited room. Values come from the homeserver and other users. */
 export type InviteInput = {
 	roomId: string;
-	/** The room's display name. Empty when the room has no name of its own. */
+	/**
+	 * The room's own name, read from its m.room.name state event. null when the
+	 * room has no such event, or an empty name in it: the SDK's Room.name is not
+	 * used for this, because it falls back to a name calculated from the members.
+	 */
 	name: unknown;
 	/** The user who sent the invite, when known. */
 	inviterId: string | null;
 	/** The inviter's display name, when known. */
 	inviterName: unknown;
-	/** Joined and invited members the client knows of. */
-	memberCount: number;
+	/**
+	 * The invite's is_direct flag (the content of our own m.room.member event):
+	 * the sender meant this invite as a direct chat with them.
+	 */
+	isDirect: boolean;
 };
 
 /** An invite, shaped for the sidebar. */
@@ -27,7 +34,7 @@ export type InviteSummary = {
 	name: string;
 	/** Who invited: their display name, else their user ID, else null when unknown. */
 	inviterName: string | null;
-	/** An unnamed two-person invite is most likely a DM. A room with its own name is a room, however few members it has. */
+	/** Whether the sender marked this invite as a direct chat (is_direct). A named room can still be one. */
 	isDm: boolean;
 };
 
@@ -49,6 +56,6 @@ export function summarizeInvite(input: InviteInput): InviteSummary {
 		roomId: input.roomId,
 		name,
 		inviterName,
-		isDm: roomName === '' && input.inviterId != null && input.memberCount === 2,
+		isDm: input.isDirect,
 	};
 }
