@@ -1064,7 +1064,8 @@ test('login: OAuth and password are offered side by side when the homeserver has
     response_modes_supported: ['query', 'fragment'], response_types_supported: ['code'],
     grant_types_supported: ['authorization_code', 'refresh_token'], code_challenge_methods_supported: ['S256'],
   }) }));
-  // MAS の homeserver と同じく、古いクライアントのための SSO も出している
+  // Tuwunel の形: OAuth もあるが、SSO は IdP を挙げていて、その先に外部の IdP が
+  // いる。委任 OIDC 優先の宣言 (oauth_aware_preferred) は付けない
   await e.page.route('**/_matrix/client/v3/login', r => r.request().method() === 'GET'
     ? r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ flows: [
       { type: 'm.login.password' }, { type: 'm.login.sso', identity_providers: [{ id: 'test-idp', name: 'Test IdP' }] }, { type: 'm.login.token' },
@@ -1077,6 +1078,35 @@ test('login: OAuth and password are offered side by side when the homeserver has
   // 並べて出す (OAuth の委任先が homeserver 自身で、SSO の先に外部の IdP がある場合があるため)
   await expect(e.page.getByTestId('matrix-login-sso')).toHaveCount(1);
   await expect(e.page.getByRole('button', { name: 'Test IdPでログインする' })).toBeVisible();
+  await e.page.locator('input[autocomplete="username"]').fill('erin');
+  await e.page.locator('input[autocomplete="current-password"]').fill(PW);
+  await e.page.getByRole('button', { name: 'ログインする', exact: true }).click();
+  await expect(e.page.getByText('@erin:matrix.test')).toBeVisible({ timeout: 60_000 });
+  expect(e.problems, 'no CSP violations or uncaught errors').toEqual([]);
+  await e.ctx.close();
+});
+
+test('login: a bare SSO is not offered next to OAuth when delegated OIDC is declared preferred', async ({ browser }) => {
+  const e = await openMatrixTab(browser);
+  // MAS の形: OAuth があり、SSO は IdP を挙げず、委任 OIDC が優先と宣言されている
+  // (oauth_aware_preferred)。SSO の行き先は OAuth と同じログインの画面になる
+  await e.page.route('**/_matrix/client/v1/auth_metadata', r => r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
+    issuer: 'https://auth.matrix.test/', authorization_endpoint: 'https://auth.matrix.test/authorize', token_endpoint: 'https://auth.matrix.test/token',
+    revocation_endpoint: 'https://auth.matrix.test/revoke', registration_endpoint: 'https://auth.matrix.test/register',
+    response_modes_supported: ['query', 'fragment'], response_types_supported: ['code'],
+    grant_types_supported: ['authorization_code', 'refresh_token'], code_challenge_methods_supported: ['S256'],
+  }) }));
+  await e.page.route('**/_matrix/client/v3/login', r => r.request().method() === 'GET'
+    ? r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ flows: [
+      { type: 'm.login.password' }, { type: 'm.login.sso', oauth_aware_preferred: true }, { type: 'm.login.token' },
+    ] }) })
+    : r.fallback());
+  await e.page.getByPlaceholder('matrix.org').fill('@erin:matrix.test');
+  await e.page.getByRole('button', { name: '次へ' }).click();
+  // OAuth のボタンは出るが、SSO のボタンは1つも出ない (同じ行き先が2つ並ばない)
+  await expect(e.page.getByRole('button', { name: 'matrix.testでログインする' })).toBeVisible({ timeout: 20_000 });
+  await expect(e.page.getByTestId('matrix-login-sso')).toHaveCount(0);
+  // パスワードの欄は出ていて、そのまま入れる
   await e.page.locator('input[autocomplete="username"]').fill('erin');
   await e.page.locator('input[autocomplete="current-password"]').fill(PW);
   await e.page.getByRole('button', { name: 'ログインする', exact: true }).click();
