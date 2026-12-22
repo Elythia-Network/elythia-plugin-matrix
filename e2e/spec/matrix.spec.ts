@@ -1365,6 +1365,68 @@ test('call: the call screen opens on joining, lists the participants, shows who 
   }
 });
 
+// --- 招待とルームからの退出 (招待の節・参加・辞退・退出の確認)
+
+test('invites: an invite shows the inviter, joining opens the room, declining drops the invite, leaving the room works', async ({ browser }) => {
+  const JOIN = `invite-join-${Date.now().toString(36)}`;
+  const DECLINE = `invite-decline-${Date.now().toString(36)}`;
+  const bobApi = await mxLogin('bob');
+  // 招待した人の表示名を、ユーザー ID と見分けられる形にしておく
+  expect((await mx(`/_matrix/client/v3/profile/${encodeURIComponent('@bob:matrix.test')}/displayname`, { method: 'PUT', token: bobApi, body: { displayname: 'Bob' } })).status).toBe(200);
+  const joinRoom = await mx('/_matrix/client/v3/createRoom', { token: bobApi, body: { name: JOIN, preset: 'private_chat', invite: ['@alice:matrix.test'] } });
+  expect(joinRoom.status).toBe(200);
+  const joinRoomId = joinRoom.json.room_id as string;
+  const declineRoom = await mx('/_matrix/client/v3/createRoom', { token: bobApi, body: { name: DECLINE, preset: 'private_chat', invite: ['@alice:matrix.test'] } });
+  expect(declineRoom.status).toBe(200);
+  const declineRoomId = declineRoom.json.room_id as string;
+  const adm = await fetch(`${ELYTHIA_API}/api/admin/accounts/create`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'root', password: PW }) });
+  expect([200, 400, 403]).toContain(adm.status);
+
+  // alice の membership を、招待した bob 側から読む (退出した後も読める)
+  const aliceMembership = async (roomId: string) => {
+    const r = await mx(`/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/state/m.room.member/${encodeURIComponent('@alice:matrix.test')}`, { token: bobApi });
+    return r.status === 200 ? (r.json.content as { membership?: string }).membership : undefined;
+  };
+  expect(await aliceMembership(joinRoomId)).toBe('invite');
+  expect(await aliceMembership(declineRoomId)).toBe('invite');
+
+  const t = await openMatrixTab(browser);
+  try {
+    await loginMatrix(t.page, 'alice');
+
+    // 招待の節に、招待した人の表示名と一緒に出る
+    const invites = t.page.getByTestId('matrix-invites');
+    await expect(invites).toBeVisible({ timeout: 30_000 });
+    const joinInvite = invites.getByTestId('matrix-invite').filter({ hasText: JOIN });
+    await expect(joinInvite).toContainText('Bob さんからの招待', { timeout: 30_000 });
+    const declineInvite = invites.getByTestId('matrix-invite').filter({ hasText: DECLINE });
+    await expect(declineInvite).toBeVisible();
+
+    // 参加すると、そのルームが開く
+    await joinInvite.getByTestId('matrix-invite-accept').click();
+    await expect.poll(() => aliceMembership(joinRoomId), { timeout: 30_000 }).toBe('join');
+    await expect(t.page.getByTestId('matrix-room-header')).toContainText(JOIN, { timeout: 30_000 });
+    await expect(joinInvite).toHaveCount(0);
+
+    // 断ると、招待が消える
+    await declineInvite.getByTestId('matrix-invite-decline').click();
+    await expect(declineInvite).toHaveCount(0, { timeout: 30_000 });
+    await expect.poll(() => aliceMembership(declineRoomId), { timeout: 30_000 }).toBe('leave');
+
+    // 退出は確認をはさんで、押すとルームから出る
+    await t.page.getByTestId('matrix-room-leave').click();
+    await expect(t.page.getByText('退出しますか?')).toBeVisible();
+    await t.page.getByTestId('matrix-room-leave-confirm').click();
+    await expect.poll(() => aliceMembership(joinRoomId), { timeout: 30_000 }).toBe('leave');
+    await expect(t.page.getByTestId('matrix-room-header')).toHaveCount(0, { timeout: 30_000 });
+    await expect(t.page.getByRole('button', { name: new RegExp(JOIN) })).toHaveCount(0);
+
+    expect(t.problems, 'no CSP violations or uncaught errors').toEqual([]);
+  } finally {
+    await t.ctx.close();
+  }
+});
+
 // --- マイクとスピーカーの選択 (Elythia-Network/elythia#4501)
 
 // 名前から deviceId を引く (Chrome の偽のデバイスは Fake Audio Input 1 / 2 などの名前)
