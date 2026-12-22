@@ -70,8 +70,9 @@ export type LoginMethods = {
 	 * Legacy SSO (`m.login.sso`): the identity providers to offer, empty when
 	 * the homeserver names none (one button for its own choice). null when not
 	 * offered. IdP を挙げる SSO は OAuth と並べて出す ({@link offeredSsoProviders})。
-	 * IdP を挙げない SSO は OAuth と並べない。OAuth の homeserver (MAS) が
-	 * 古いクライアントのために出す SSO は、行き先が OAuth と同じログインの画面になるため
+	 * IdP を挙げない SSO は、委任 OIDC が優先と宣言されているとき (MAS の形) だけ
+	 * OAuth と並べない。その場合に限り、SSO の行き先が OAuth と同じログインの画面に
+	 * なると分かるため。宣言が無ければ、汎用の SSO ボタンも救済として出す
 	 */
 	sso: SsoProvider[] | null;
 	/** Which redirect {@link startSsoLogin} uses. */
@@ -87,8 +88,8 @@ export async function getLoginMethods(baseUrl: string): Promise<LoginMethods> {
 	if (oauth == null && flows == null) {
 		throw new Error(`${baseUrl} は Matrix の homeserver として応答しません`);
 	}
-	const { password, sso, ssoType } = readLoginFlows(flows?.flows);
-	return { oauth, password, sso: offeredSsoProviders(oauth != null, sso), ssoType };
+	const { password, sso, ssoType, delegatedOidcPreferred } = readLoginFlows(flows?.flows);
+	return { oauth, password, sso: offeredSsoProviders(oauth != null, sso, delegatedOidcPreferred), ssoType };
 }
 
 export function redirectUri(): string {
