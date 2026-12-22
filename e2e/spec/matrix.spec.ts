@@ -1385,7 +1385,7 @@ test('invites: an invite shows the inviter, joining opens the room, declining dr
   // alice の membership を、招待した bob 側から読む (退出した後も読める)
   const aliceMembership = async (roomId: string) => {
     const r = await mx(`/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/state/m.room.member/${encodeURIComponent('@alice:matrix.test')}`, { token: bobApi });
-    return r.status === 200 ? (r.json.content as { membership?: string }).membership : undefined;
+    return r.status === 200 ? (r.json as { membership?: string }).membership : undefined;
   };
   expect(await aliceMembership(joinRoomId)).toBe('invite');
   expect(await aliceMembership(declineRoomId)).toBe('invite');
