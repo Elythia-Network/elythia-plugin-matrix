@@ -12,16 +12,16 @@ SPDX-License-Identifier: AGPL-3.0-only
 		</div>
 		<SecurityPanel :client="client" :refresh="securityTick" @verifyOwnDevice="verifyOwnDevice"/>
 		<div v-if="verifyError !== ''" :class="$style.error">{{ verifyError }}</div>
-		<div v-if="prepared && inviteList.length > 0" :class="$style.inviteSection">
+		<div v-if="prepared && inviteList.length > 0" :class="$style.inviteSection" data-testid="matrix-invites">
 			<div :class="$style.inviteHeading">招待 ({{ inviteList.length }})</div>
-			<div v-for="entry in inviteList" :key="entry.room.roomId" :class="$style.inviteItem">
+			<div v-for="entry in inviteList" :key="entry.room.roomId" :class="$style.inviteItem" data-testid="matrix-invite">
 				<div :class="$style.inviteMeta">
 					<span :class="$style.roomName">{{ entry.summary.name }}</span>
 					<span v-if="entry.summary.inviterName != null" :class="$style.inviter">{{ entry.summary.inviterName }} さんからの招待<template v-if="entry.summary.isDm"> (DM)</template></span>
 				</div>
 				<div :class="$style.inviteActions">
-					<MkButton small primary :disabled="inviteBusy != null" @click="acceptInvite(entry.room)">参加する</MkButton>
-					<MkButton small :disabled="inviteBusy != null" @click="declineInvite(entry.room)">断る</MkButton>
+					<MkButton small primary :disabled="inviteBusy != null" data-testid="matrix-invite-accept" @click="acceptInvite(entry.room)">参加する</MkButton>
+					<MkButton small :disabled="inviteBusy != null" data-testid="matrix-invite-decline" @click="declineInvite(entry.room)">断る</MkButton>
 				</div>
 			</div>
 			<div v-if="inviteError !== ''" :class="$style.error">{{ inviteError }}</div>
@@ -42,15 +42,15 @@ SPDX-License-Identifier: AGPL-3.0-only
 	</div>
 
 	<div v-if="selected != null" :class="$style.main">
-		<div :class="$style.roomHeader">
+		<div :class="$style.roomHeader" data-testid="matrix-room-header">
 			<button class="_button" :class="$style.back" @click="selectedId = null"><i class="ti ti-arrow-left"></i></button>
 			<span :class="$style.roomName">{{ selected.name }}</span>
 			<template v-if="leaveConfirmId === selected.roomId">
 				<span :class="$style.leaveConfirm">退出しますか?</span>
-				<MkButton small danger :disabled="leaving" @click="leaveRoom(selected)">退出する</MkButton>
+				<MkButton small danger :disabled="leaving" data-testid="matrix-room-leave-confirm" @click="leaveRoom(selected)">ルームから退出する</MkButton>
 				<MkButton small :disabled="leaving" @click="leaveConfirmId = null">やめる</MkButton>
 			</template>
-			<MkButton v-else small @click="leaveConfirmId = selected.roomId">退出する</MkButton>
+			<MkButton v-else small data-testid="matrix-room-leave" @click="leaveConfirmId = selected.roomId">ルームから退出する</MkButton>
 		</div>
 		<div v-if="leaveError !== ''" :class="$style.error">{{ leaveError }}</div>
 		<CallPanel :key="selected.roomId" :client="client" :room="selected"/>
@@ -108,7 +108,7 @@ import type { EncryptedFile } from './attachment.js';
 import { summarizeInvite } from './invites.js';
 import type { InviteSummary } from './invites.js';
 import CallPanel from './CallPanel.vue';
-import { callState } from './callState.js';
+import { callState, leaveCall } from './callState.js';
 import MxcImage from './MxcImage.vue';
 import SecurityPanel from './SecurityPanel.vue';
 import VerificationPanel from './VerificationPanel.vue';
@@ -180,16 +180,22 @@ function refreshRooms(): void {
 
 // 招待した人は、自分の m.room.member (invite) の送り主。表示名は、その人の
 // メンバー情報があればそこから取る (無ければ summarizeInvite が ID で代える)。
+// DM かどうかは、その member event の中身の is_direct で判断する。
+// ルームの名前は m.room.name の state event そのものから取る。Room.name は名前の
+// event が無いときにメンバーから計算した名前を返すので、「名前があるか」の判断には
+// 使えない。名前の event が無い (または名前が空の) ルームは、名前なしとして渡す。
 function inviteSummaryOf(room: Room): InviteSummary {
 	const myId = props.client.getUserId();
 	const inviteEvent = myId == null ? undefined : room.currentState.getStateEvents('m.room.member', myId);
 	const inviterId = inviteEvent?.getSender() ?? null;
+	const nameEvent = room.currentState.getStateEvents('m.room.name', '');
+	const rawName: unknown = nameEvent?.getContent().name;
 	return summarizeInvite({
 		roomId: room.roomId,
-		name: room.name,
+		name: typeof rawName === 'string' && rawName.trim() !== '' ? rawName : null,
 		inviterId,
 		inviterName: inviterId == null ? null : room.getMember(inviterId)?.name ?? null,
-		memberCount: room.getJoinedMemberCount() + room.getInvitedMemberCount(),
+		isDirect: inviteEvent?.getContent().is_direct === true,
 	});
 }
 
@@ -235,6 +241,9 @@ async function leaveRoom(room: Room): Promise<void> {
 	leaving.value = true;
 	leaveError.value = '';
 	try {
+		// そのルームで通話中なら、先に通話から抜ける (通話の状態は callState にある)。
+		// 通話側の退出は失敗しても callState.error に残るので、ルームの退出は続ける
+		if (callState.call != null && callState.roomId === room.roomId) await leaveCall();
 		await props.client.leave(room.roomId);
 		leaveConfirmId.value = null;
 		if (selectedId.value === room.roomId) selectedId.value = null;
