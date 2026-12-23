@@ -7,7 +7,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 	通話に使うマイクとスピーカーを選ぶ (Elythia-Network/elythia#4501)。通話の画面と、
 	通話に入る前のルームの欄に置く。マイクの入力の大きさのメーターも出す。通話の中では
 	通話のマイクを、通話の前は「マイクを試す」で開いたマイクを測る。カメラの選択と、
-	通話の前に映像を試す欄、着信音のオン・オフもここに置く (#4507)。
+	通話の前に映像を試す欄、着信音のオン・オフもここに置く (#4507)。入るときに
+	マイクを切るか・カメラを入れるかもここに置く (次の参加から効く)。
 -->
 <template>
 <div :class="$style.root" data-testid="matrix-devices">
@@ -55,6 +56,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 		<VideoView :track="cameraPreview.getVideoTracks()[0]" mirror data-testid="matrix-camera-preview"/>
 	</div>
 	<MkSwitch :modelValue="callState.ringtone" data-testid="matrix-ringtone-switch" @update:modelValue="setRingtone">着信音を鳴らす</MkSwitch>
+	<MkSwitch :modelValue="callState.joinMuted" data-testid="matrix-call-join-muted" @update:modelValue="setJoinMuted">参加するときはマイクを切って入る</MkSwitch>
+	<MkSwitch :modelValue="callState.joinCameraOn" data-testid="matrix-call-join-camera" @update:modelValue="setJoinCameraOn">参加するときはカメラを入れて入る</MkSwitch>
 	<div v-if="message !== ''" :class="$style.warn">{{ message }}</div>
 </div>
 </template>
@@ -62,7 +65,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 <script lang="ts" setup>
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from 'vue';
 import { MkButton, MkSwitch } from '@/plugin-api.js';
-import { callState, setCameraDevice, setMicDevice, setRingtone, setSpeakerDevice } from './callState.js';
+import { callState, setCameraDevice, setJoinCameraOn, setJoinMuted, setMicDevice, setRingtone, setSpeakerDevice } from './callState.js';
 import { deviceConstraint, deviceOptions, isMissing, openWithFallback } from './devices.js';
 import type { DeviceOption } from './devices.js';
 import VideoView from './VideoView.vue';
