@@ -72,6 +72,10 @@ export type CallOptions = {
 	noRing?: boolean;
 	/** The camera to open, or null for the browser's default (#4507). */
 	cameraDevice?: string | null;
+	/** Join with the microphone already muted, so the others see it from the start. */
+	joinMuted?: boolean;
+	/** Join with the camera already on, so the others see video from the start. */
+	joinCameraOn?: boolean;
 };
 
 export type CallCallbacks = {
@@ -105,6 +109,11 @@ export type CallCallbacks = {
 	onRingSent?(eventId: string): void;
 	/** The camera that actually opened (its deviceId), or undefined when the camera is off (#4507). */
 	onCameraDevice?(deviceId: string | undefined): void;
+	/**
+	 * Turning the camera on as part of joining failed. The call itself goes on
+	 * with the camera off; this is the message the in-call toggle would show.
+	 */
+	onVideoError?(message: string): void;
 };
 
 // マイクの取り方。RNNoise を使うときは、ブラウザ標準のノイズ除去を切る (二重にかけると
@@ -706,6 +715,14 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 		});
 		return opened.track == null ? [] : [opened.track];
 	};
+	// カメラを入れる。通話の途中の切り替えと、入るときに最初から入れるのとで、同じ手順を使う
+	const enableCamera = async (): Promise<void> => {
+		assertConnected();
+		// LiveKit が止めたまま残した出版があれば、先に取り下げる (onCameraMuted と同じ理由)
+		const left = cameraTrack();
+		if (left != null) await lk.localParticipant.unpublishTrack(left);
+		await publishVideo(openCamera);
+	};
 	// **LiveKit が自分でカメラを止めた (mute) ら、取り下げて状態をそろえる。** 選んだカメラが
 	// 抜かれると、LiveKit は同じカメラで開き直そうとして失敗し、mute で終える。こちらは
 	// カメラを mute しない (止めるときは取り下げる) ので、mute のまま残ると「止まっている」と
@@ -852,6 +869,28 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 		const first = applyNoiseSuppression(wantRnnoise, false);
 		noiseChange = first.catch(() => {});
 		setNoiseMode(await first);
+		// 入るときの設定は、参加の印 (この後の session.join) を出す前に効かせる。ほかの人には
+		// 最初からその状態で見える。**効かせられなくても参加は続ける。** マイクは、実際に
+		// 切れたかどうかが参加者の一覧に出るので、そちらが正しい状態になる。カメラは、
+		// 通話の途中で入れるときと同じ理由を伝える
+		if (options.joinMuted === true) {
+			try {
+				await lk.localParticipant.getTrackPublication(Track.Source.Microphone)?.mute();
+			} catch (err) {
+				console.warn('[matrix] could not mute the microphone on joining', err);
+			}
+			reportParticipants();
+		}
+		if (options.joinCameraOn === true) {
+			try {
+				await enableCamera();
+			} catch (err) {
+				if (!(err instanceof LeftCallError)) callbacks.onVideoError?.(`カメラを使えませんでした: ${err instanceof Error ? err.message : String(err)}`);
+			} finally {
+				reportParticipants();
+				reportCameraDevice();
+			}
+		}
 	} catch (err) {
 		// 自分で切るので、切断の知らせは出さない。出すと、本当の理由 (マイクを拒否された
 		// など) が「接続が切れました」に差し替わる
@@ -947,11 +986,7 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 			if (leaving) return;
 			try {
 				if (on) {
-					assertConnected();
-					// LiveKit が止めたまま残した出版があれば、先に取り下げる (onCameraMuted と同じ理由)
-					const left = cameraTrack();
-					if (left != null) await lk.localParticipant.unpublishTrack(left);
-					await publishVideo(openCamera);
+					await enableCamera();
 				} else {
 					const track = cameraTrack();
 					if (track != null) await lk.localParticipant.unpublishTrack(track);
