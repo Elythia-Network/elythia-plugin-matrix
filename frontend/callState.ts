@@ -13,7 +13,7 @@ import type { MatrixClient, Room } from 'matrix-js-sdk';
 import type { ActiveCall, NoiseMode } from './call.js';
 import type { CallParticipant } from './participants.js';
 import { fellBack, loadDevice, saveDevice } from './devices.js';
-import { loadJoinCameraOn, loadJoinMuted, loadNoiseSuppression, loadRingtone, saveJoinCameraOn, saveJoinMuted, saveNoiseSuppression, saveRingtone } from './session.js';
+import { loadJoinCameraOn, loadJoinMicOn, loadNoiseSuppression, loadRingtone, saveJoinCameraOn, saveJoinMicOn, saveNoiseSuppression, saveRingtone } from './session.js';
 import type { CallTransport } from './rtc.js';
 
 export const callState = reactive({
@@ -72,8 +72,8 @@ export const callState = reactive({
 	cameraDeviceSwitching: false,
 	/** Whether to ring when a call notification arrives (kept per device, #4507). */
 	ringtone: loadRingtone(),
-	/** Whether to join calls with the microphone already muted (kept per device). */
-	joinMuted: loadJoinMuted(),
+	/** Whether to join calls with the microphone on (kept per device). */
+	joinMicOn: loadJoinMicOn(),
 	/** Whether to join calls with the camera already on (kept per device). */
 	joinCameraOn: loadJoinCameraOn(),
 });
@@ -209,7 +209,7 @@ async function join(client: MatrixClient, room: Room, transport: CallTransport, 
 					callState.error = reason;
 				});
 			},
-		}, { noiseSuppression: callState.noiseSuppression, micDevice: callState.micDevice, speakerDevice: callState.speakerDevice, noRing, cameraDevice: callState.cameraDevice, joinMuted: callState.joinMuted, joinCameraOn: callState.joinCameraOn });
+		}, { noiseSuppression: callState.noiseSuppression, micDevice: callState.micDevice, speakerDevice: callState.speakerDevice, noRing, cameraDevice: callState.cameraDevice, joinMicOn: callState.joinMicOn, joinCameraOn: callState.joinCameraOn });
 		if (cancelJoin) {
 			callState.noiseMode = null;
 			callState.participants = [];
@@ -411,12 +411,12 @@ export function setRingtone(on: boolean): void {
 }
 
 /**
- * Whether to join calls with the microphone already muted, from the next call
- * on. **今の通話には触らない** (途中で切り替えるのは setMicrophoneMuted)。
+ * Whether to join calls with the microphone on, from the next call on.
+ * **今の通話には触らない** (途中で切り替えるのは setMicrophoneMuted)。
  */
-export function setJoinMuted(on: boolean): void {
-	callState.joinMuted = on;
-	saveJoinMuted(on);
+export function setJoinMicOn(on: boolean): void {
+	callState.joinMicOn = on;
+	saveJoinMicOn(on);
 }
 
 /**

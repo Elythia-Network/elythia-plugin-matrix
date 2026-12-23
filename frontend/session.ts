@@ -198,22 +198,22 @@ export function saveRingtone(on: boolean, kv: KV | null = storage('local')): voi
 	}
 }
 
-// 通話に入るとき、マイクを切った状態で入るか。既定は切らない。端末ごとに覚える
-const JOIN_MUTED_KEY = 'elythia-plugin-matrix:join-muted';
+// 通話に入るとき、マイクを入れた状態で入るか。既定は入れる。端末ごとに覚える
+const JOIN_MIC_ON_KEY = 'elythia-plugin-matrix:join-mic-on';
 
-/** Whether to join calls with the microphone already muted, as set on this device. Off unless turned on. */
-export function loadJoinMuted(kv: KV | null = storage('local')): boolean {
+/** Whether to join calls with the microphone on, as set on this device. On unless turned off. */
+export function loadJoinMicOn(kv: KV | null = storage('local')): boolean {
 	try {
-		return kv?.getItem(JOIN_MUTED_KEY) === 'on';
+		return kv?.getItem(JOIN_MIC_ON_KEY) !== 'off';
 	} catch {
-		return false;
+		return true;
 	}
 }
 
-/** Remembers whether to join calls with the microphone already muted. */
-export function saveJoinMuted(on: boolean, kv: KV | null = storage('local')): void {
+/** Remembers whether to join calls with the microphone on. */
+export function saveJoinMicOn(on: boolean, kv: KV | null = storage('local')): void {
 	try {
-		kv?.setItem(JOIN_MUTED_KEY, on ? 'on' : 'off');
+		kv?.setItem(JOIN_MIC_ON_KEY, on ? 'on' : 'off');
 	} catch {
 		// 保存できないブラウザでは、このタブの間だけ効く
 	}
