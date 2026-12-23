@@ -1365,6 +1365,75 @@ test('call: the call screen opens on joining, lists the participants, shows who 
   }
 });
 
+test('call: joining with the join preferences starts muted and with the camera on, for the others from the start', async ({ browser }) => {
+  const ROOM_NAME = `joinprefs-${Date.now().toString(36)}`;
+  const adm = await fetch(`${ELYTHIA_API}/api/admin/accounts/create`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'root', password: PW }) });
+  expect([200, 400, 403]).toContain(adm.status);
+  const aliceApi = await mxLogin('alice');
+  const bobApi = await mxLogin('bob');
+  const room = await mx('/_matrix/client/v3/createRoom', { token: aliceApi, body: {
+    name: ROOM_NAME, preset: 'private_chat', invite: ['@bob:matrix.test'],
+    power_level_content_override: { events: { 'org.matrix.msc3401.call.member': 0 } },
+  } });
+  expect(room.status).toBe(200);
+  const roomId = room.json.room_id as string;
+  expect((await mx(`/_matrix/client/v3/join/${encodeURIComponent(roomId)}`, { token: bobApi, body: {} })).status).toBe(200);
+
+  const a = await openMatrixTab(browser);
+  const b = await openMatrixTab(browser);
+  try {
+    await loginMatrix(a.page, 'alice');
+    await loginMatrix(b.page, 'bob');
+    for (const t of [a, b]) {
+      await t.page.getByRole('button', { name: new RegExp(ROOM_NAME) }).click({ timeout: 30_000 });
+    }
+
+    // alice は入る前に、デバイスの欄で「切って入る」「カメラを入れて入る」をオンにする
+    await a.page.getByTestId('matrix-devices-toggle').click();
+    const joinMuted = a.page.getByTestId('matrix-call-join-muted');
+    await joinMuted.getByText('参加するときはマイクを切って入る').click();
+    await expect(joinMuted.getByTestId('switch-toggle')).toHaveAttribute('data-checked', 'true');
+    const joinCamera = a.page.getByTestId('matrix-call-join-camera');
+    await joinCamera.getByText('参加するときはカメラを入れて入る').click();
+    await expect(joinCamera.getByTestId('switch-toggle')).toHaveAttribute('data-checked', 'true');
+
+    // bob が先に入り、alice が後から入る。bob からは、alice は最初から切った状態で、
+    // カメラの映像つきで見える
+    await b.page.getByRole('button', { name: '通話を始める' }).click({ timeout: 30_000 });
+    await expect(b.page).toHaveURL(/\/plugin\/matrix\/call$/, { timeout: 30_000 });
+    await expect(a.page.getByText('通話に1人が参加しています')).toBeVisible({ timeout: 30_000 });
+    await a.page.getByRole('button', { name: '通話に参加する' }).click();
+    await expect(a.page).toHaveURL(/\/plugin\/matrix\/call$/, { timeout: 30_000 });
+
+    const screen = (t: MatrixTab) => t.page.getByTestId('matrix-call-screen');
+    const tile = (t: MatrixTab, user: string) => screen(t).locator(`[data-testid="matrix-call-participant"][data-user-id="@${user}:matrix.test"]`);
+    await expect(tile(b, 'alice')).toHaveAttribute('data-connected', 'true', { timeout: 30_000 });
+    await expect(tile(b, 'alice')).toHaveAttribute('data-muted', 'true');
+    await expect(tile(b, 'alice')).toHaveAttribute('data-camera', 'true');
+    await expect(tile(b, 'alice').getByTestId('matrix-call-camera')).toBeVisible();
+    // alice 自身の画面でも、切った状態とカメラが入った状態で出る
+    await expect(a.page.getByTestId('matrix-call-mute')).toHaveAttribute('data-muted', 'true');
+    await expect(a.page.getByTestId('matrix-call-camera-toggle')).toHaveAttribute('data-on', 'true');
+    // 切っているので、bob に声は届かない (トラック自体は届いている)
+    await expect(b.page.getByTestId('matrix-call-remote-audio')).toHaveAttribute('data-count', '1');
+    await expect.poll(async () => {
+      const levels = await remoteLevels(b.page);
+      return levels.length === 1 && levels[0] < 0.005;
+    }, { timeout: 30_000, intervals: [500] }).toBe(true);
+
+    // 退出すると、相手の一覧から消える
+    await screen(a).getByRole('button', { name: '退出する' }).click();
+    await expect(a.page.getByTestId('matrix-call-idle')).toBeVisible({ timeout: 30_000 });
+    await expect(tile(b, 'alice')).toHaveCount(0, { timeout: 30_000 });
+    await screen(b).getByRole('button', { name: '退出する' }).click();
+    await expect(b.page.getByTestId('matrix-call-idle')).toBeVisible({ timeout: 30_000 });
+
+    for (const t of [a, b]) expect(t.problems, 'no CSP violations or uncaught errors').toEqual([]);
+  } finally {
+    for (const t of [a, b]) await t.ctx.close();
+  }
+});
+
 // --- 招待とルームからの退出 (招待の節・参加・辞退・退出の確認)
 
 test('invites: an invite shows the inviter, joining opens the room, declining drops the invite, leaving the room works', async ({ browser }) => {
