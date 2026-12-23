@@ -72,8 +72,8 @@ export type CallOptions = {
 	noRing?: boolean;
 	/** The camera to open, or null for the browser's default (#4507). */
 	cameraDevice?: string | null;
-	/** Join with the microphone already muted, so the others see it from the start. */
-	joinMuted?: boolean;
+	/** Join with the microphone on; when off, join muted so the others see it from the start. */
+	joinMicOn?: boolean;
 	/** Join with the camera already on, so the others see video from the start. */
 	joinCameraOn?: boolean;
 };
@@ -873,7 +873,7 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 		// 最初からその状態で見える。**効かせられなくても参加は続ける。** マイクは、実際に
 		// 切れたかどうかが参加者の一覧に出るので、そちらが正しい状態になる。カメラは、
 		// 通話の途中で入れるときと同じ理由を伝える
-		if (options.joinMuted === true) {
+		if (options.joinMicOn === false) {
 			try {
 				await lk.localParticipant.getTrackPublication(Track.Source.Microphone)?.mute();
 			} catch (err) {

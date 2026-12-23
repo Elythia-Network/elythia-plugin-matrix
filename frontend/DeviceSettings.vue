@@ -56,8 +56,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 		<VideoView :track="cameraPreview.getVideoTracks()[0]" mirror data-testid="matrix-camera-preview"/>
 	</div>
 	<MkSwitch :modelValue="callState.ringtone" data-testid="matrix-ringtone-switch" @update:modelValue="setRingtone">着信音を鳴らす</MkSwitch>
-	<MkSwitch :modelValue="callState.joinMuted" data-testid="matrix-call-join-muted" @update:modelValue="setJoinMuted">参加するときはマイクを切って入る</MkSwitch>
-	<MkSwitch :modelValue="callState.joinCameraOn" data-testid="matrix-call-join-camera" @update:modelValue="setJoinCameraOn">参加するときはカメラを入れて入る</MkSwitch>
+	<MkSwitch :modelValue="callState.joinMicOn" data-testid="matrix-call-join-mic" @update:modelValue="setJoinMicOn">参加するときはマイクをオンにする</MkSwitch>
+	<MkSwitch :modelValue="callState.joinCameraOn" data-testid="matrix-call-join-camera" @update:modelValue="setJoinCameraOn">参加するときはカメラをオンにする</MkSwitch>
 	<div v-if="message !== ''" :class="$style.warn">{{ message }}</div>
 </div>
 </template>
@@ -65,7 +65,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 <script lang="ts" setup>
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from 'vue';
 import { MkButton, MkSwitch } from '@/plugin-api.js';
-import { callState, setCameraDevice, setJoinCameraOn, setJoinMuted, setMicDevice, setRingtone, setSpeakerDevice } from './callState.js';
+import { callState, setCameraDevice, setJoinCameraOn, setJoinMicOn, setMicDevice, setRingtone, setSpeakerDevice } from './callState.js';
 import { deviceConstraint, deviceOptions, isMissing, openWithFallback } from './devices.js';
 import type { DeviceOption } from './devices.js';
 import VideoView from './VideoView.vue';

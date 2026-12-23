@@ -1388,13 +1388,14 @@ test('call: joining with the join preferences starts muted and with the camera o
       await t.page.getByRole('button', { name: new RegExp(ROOM_NAME) }).click({ timeout: 30_000 });
     }
 
-    // alice は入る前に、デバイスの欄で「切って入る」「カメラを入れて入る」をオンにする
+    // alice は入る前に、デバイスの欄でマイクをオフにし (既定はオン)、カメラをオンにする
     await a.page.getByTestId('matrix-devices-toggle').click();
-    const joinMuted = a.page.getByTestId('matrix-call-join-muted');
-    await joinMuted.getByText('参加するときはマイクを切って入る').click();
-    await expect(joinMuted.getByTestId('switch-toggle')).toHaveAttribute('data-checked', 'true');
+    const joinMic = a.page.getByTestId('matrix-call-join-mic');
+    await expect(joinMic.getByTestId('switch-toggle')).toHaveAttribute('data-checked', 'true');
+    await joinMic.getByText('参加するときはマイクをオンにする').click();
+    await expect(joinMic.getByTestId('switch-toggle')).toHaveAttribute('data-checked', 'false');
     const joinCamera = a.page.getByTestId('matrix-call-join-camera');
-    await joinCamera.getByText('参加するときはカメラを入れて入る').click();
+    await joinCamera.getByText('参加するときはカメラをオンにする').click();
     await expect(joinCamera.getByTestId('switch-toggle')).toHaveAttribute('data-checked', 'true');
 
     // bob が先に入り、alice が後から入る。bob からは、alice は最初から切った状態で、
