@@ -78,7 +78,8 @@ export const callState = reactive({
 	joinCameraOn: loadJoinCameraOn(),
 });
 
-// 参加の途中で抜けるよう頼まれた (ログアウトなど)。参加が済んだら、すぐに抜ける
+// 参加の途中で抜けるよう頼まれた (ログアウトなど)。参加が済んだら、すぐに抜ける。
+// joinCall にも取り消しの知らせとして渡し、取り消された参加ではメディアを出さないようにする
 let cancelJoin = false;
 // 参加の途中の処理。参加の途中で抜けるときは、抜け終わるまで待つ
 let joining: Promise<void> | null = null;
@@ -209,7 +210,7 @@ async function join(client: MatrixClient, room: Room, transport: CallTransport, 
 					callState.error = reason;
 				});
 			},
-		}, { noiseSuppression: callState.noiseSuppression, micDevice: callState.micDevice, speakerDevice: callState.speakerDevice, noRing, cameraDevice: callState.cameraDevice, joinMicOn: callState.joinMicOn, joinCameraOn: callState.joinCameraOn });
+		}, { noiseSuppression: callState.noiseSuppression, micDevice: callState.micDevice, speakerDevice: callState.speakerDevice, noRing, cameraDevice: callState.cameraDevice, joinMicOn: callState.joinMicOn, joinCameraOn: callState.joinCameraOn, cancelled: () => cancelJoin });
 		if (cancelJoin) {
 			callState.noiseMode = null;
 			callState.participants = [];

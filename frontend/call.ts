@@ -17,7 +17,7 @@
 //
 // カメラと画面の共有も、同じ接続で送る (#4492)。DM で通話を始めるときは、相手を呼び出す。
 
-import { BaseKeyProvider, ConnectionState, Room as LiveKitRoom, RoomEvent as LiveKitEvent, Track, TrackEvent, VideoPresets, createLocalScreenTracks, createLocalVideoTrack, isE2EESupported } from 'livekit-client';
+import { BaseKeyProvider, ConnectionState, Room as LiveKitRoom, RoomEvent as LiveKitEvent, Track, TrackEvent, VideoPresets, createLocalAudioTrack, createLocalScreenTracks, createLocalVideoTrack, isE2EESupported } from 'livekit-client';
 import type { AudioCaptureOptions, LocalAudioTrack, LocalTrack, LocalVideoTrack, Participant, RemoteTrack } from 'livekit-client';
 import E2EEWorker from 'livekit-client/e2ee-worker?worker';
 import { MatrixRTCSessionEvent, MembershipManagerEvent, Status } from 'matrix-js-sdk/lib/matrixrtc/index.js';
@@ -76,6 +76,13 @@ export type CallOptions = {
 	joinMicOn?: boolean;
 	/** Join with the camera already on, so the others see video from the start. */
 	joinCameraOn?: boolean;
+	/**
+	 * Whether the join has been cancelled from outside (logging out and the
+	 * like) while it is still opening the media. Checked before anything is
+	 * published, so a cancelled join does not put the camera or the microphone
+	 * on the SFU after all.
+	 */
+	cancelled?: () => boolean;
 };
 
 export type CallCallbacks = {
@@ -284,6 +291,11 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 	const roomKeys = new Map<LiveKitRoom, RoomKeyProvider>();
 	const audio = new Map<RemoteTrack, { el: HTMLMediaElement; lk: LiveKitRoom }>();
 	let leaving = false;
+	// 参加の途中か。**取り消しが効くのは参加の間だけにする。** 通話が始まった後の
+	// カメラや画面の共有で、外の都合 (次の参加の取り消しなど) を読まないため。
+	// 取り消されたら、メディアを開く前と出す前に確かめて、どちらも出さない
+	let joining = true;
+	const joinAborted = (): boolean => joining && options.cancelled?.() === true;
 	let micDevice = options.micDevice ?? null;
 	let speakerDevice = options.speakerDevice ?? null;
 	// 相手の声の出力先を変える。変えられなければ既定に戻し、そのことを知らせる
@@ -681,15 +693,20 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 		if (lk.state !== ConnectionState.Connected) throw new Error('通話のサーバーにつなぎ直しています。少し待ってからやり直してください');
 	};
 	const publishVideo = async (create: () => Promise<LocalTrack[]>): Promise<void> => {
+		// 開く前に、抜ける・取り消されていないか見る。取り消されていたら、カメラの
+		// 許可も聞かないし、画面の選択も出さない
+		if (leaving || joinAborted()) throw new LeftCallError();
 		const tracks = await create();
 		for (const t of tracks) pendingVideo.add(t);
 		try {
-			if (leaving) throw new LeftCallError();
-			// 開いている間 (許可や画面の選択を待つ間) につなぎ直しが始まったか、同じ種類を出していないか
+			// 開いている間 (許可や画面の選択を待つ間) に抜ける・取り消されたら、出さない。
+			// 作ったトラックは catch で止める (出したことにはならない)
+			if (leaving || joinAborted()) throw new LeftCallError();
+			// つなぎ直しが始まったか、同じ種類を出していないか
 			assertConnected();
 			if (tracks.some(t => lk.localParticipant.getTrackPublication(t.source) != null)) throw new Error('すでに出しています');
 			for (const t of tracks) await lk.localParticipant.publishTrack(t);
-			if (leaving) throw new LeftCallError();
+			if (leaving || joinAborted()) throw new LeftCallError();
 		} catch (err) {
 			for (const t of tracks) t.stop();
 			throw err;
@@ -853,34 +870,41 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 		await lk.connect(publisherToken.url, publisherToken.jwt);
 		// RNNoise を使えないブラウザでは、最初からブラウザ標準のノイズ除去で開く (開き直さない)
 		const wantRnnoise = options.noiseSuppression && rnnoiseSupported();
-		// **無くなったマイクは、開く前に外す。** setMicrophoneEnabled は開けないと公開の予約を
-		// 取り消し、続けて開き直しても相手に声が届かなかった (実測)。開き直しは restartTrack で行う
+		// **無くなったマイクは、開く前に外す。** 頼んだマイクが開けなければ参加自体が
+		// 終わるので、一覧と突き合わせて、無いものは先に外す。開き直しは restartTrack で行う
 		const present = await presentDevices('audioinput');
 		let firstDevice = openableDevice(micDevice, present.options, present.labeled);
 		// 名前が読めない (許可が「毎回確認」など) と、一覧からは無くなったか分からない。開けるか先に試す
 		if (firstDevice != null && !present.labeled) firstDevice = await probeDevice(firstDevice);
-		await lk.localParticipant.setMicrophoneEnabled(true, micOptions(wantRnnoise, firstDevice));
+		// **マイクは、トラックを作ってから出す。切って入るときは、出す前に切る。**
+		// 出してから切ると、ノイズ除去の適用 (RNNoise の読み込み) を待つ間、切っていない
+		// トラックが SFU に出る。先にいる人の接続は既定でトラックを自動で購読するので、
+		// その間の声が届いてしまう。切った状態で出すと、SFU へも最初から切ったものとして
+		// 伝わる。切ったまま開き直しても (ノイズ除去の付け直しやマイクの切り替え)、
+		// LiveKit は新しい下のトラックを切ったままにするので、この順序は崩れない
+		if (joinAborted()) throw new LeftCallError();
+		const mic = await createLocalAudioTrack(micOptions(wantRnnoise, firstDevice));
+		try {
+			if (options.joinMicOn === false) await mic.mute();
+			if (joinAborted()) throw new LeftCallError();
+			await lk.localParticipant.publishTrack(mic);
+		} catch (err) {
+			// 出せなかったトラックは止める (誰も止めないままマイクをつかみ続けない)
+			mic.stop();
+			throw err;
+		}
 		// 実際に開いたマイクを知らせる。抜かれたマイクを LiveKit が開き直したときも
-		const opened = micTrack();
-		opened?.on(TrackEvent.Restarted, reportMicDevice);
+		mic.on(TrackEvent.Restarted, reportMicDevice);
 		reportMicDevice();
 		// 参加のときの適用も、切り替えと同じ鎖に乗せる。乗せないと、適用の途中で RNNoise が
 		// 壊れたときの戻しが、適用より先に走って何もしない
 		const first = applyNoiseSuppression(wantRnnoise, false);
 		noiseChange = first.catch(() => {});
 		setNoiseMode(await first);
-		// 入るときの設定は、参加の印 (この後の session.join) を出す前に効かせる。ほかの人には
-		// 最初からその状態で見える。**効かせられなくても参加は続ける。** マイクは、実際に
-		// 切れたかどうかが参加者の一覧に出るので、そちらが正しい状態になる。カメラは、
-		// 通話の途中で入れるときと同じ理由を伝える
-		if (options.joinMicOn === false) {
-			try {
-				await lk.localParticipant.getTrackPublication(Track.Source.Microphone)?.mute();
-			} catch (err) {
-				console.warn('[matrix] could not mute the microphone on joining', err);
-			}
-			reportParticipants();
-		}
+		// 入るときのカメラは、参加の印 (この後の session.join) を出す前に効かせる。ほかの
+		// 人には最初からカメラつきで見える。**効かせられなくても参加は続ける。** 理由は、
+		// 通話の途中で入れるときと同じ理由を伝える。マイクを切って入る設定は、トラックを
+		// 出す前に効かせてある (上のマイクを開く所)
 		if (options.joinCameraOn === true) {
 			try {
 				await enableCamera();
@@ -897,6 +921,13 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 		leaving = true;
 		await releaseMedia().catch(() => {});
 		throw err;
+	}
+	// メディアを開く間に参加を取り消されていたら、参加の印は出さない。出したもの
+	// (カメラなど) は畳んでから返す (呼ぶ側は、取り消した参加として扱う)
+	if (joinAborted()) {
+		leaving = true;
+		await releaseMedia().catch(() => {});
+		throw new LeftCallError();
 	}
 	session.on(MatrixRTCSessionEvent.MembershipManagerError, onMembershipError);
 	session.on(MembershipManagerEvent.ProbablyLeft, onProbablyLeft);
@@ -919,6 +950,8 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 	const ring = options.noRing !== true && directRoomIds(client.getAccountData(EventType.Direct)?.getContent()).has(room.roomId);
 	session.join(own, [published], { callIntent: 'm.audio', manageMediaKeys: encrypted, ...(ring ? { notificationType: 'ring' as const } : {}), ...DELAYED_LEAVE });
 	reconcileSubscribers();
+	// ここからは参加の途中ではない。通話中の操作で取り消しの知らせを読まないようにする
+	joining = false;
 
 	return {
 		encrypted,
