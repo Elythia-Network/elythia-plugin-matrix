@@ -51,22 +51,23 @@ async function lk(method: string, video: Record<string, unknown>, body: unknown,
   expect(res.status, method).toBe(200);
   return res.json();
 }
-type LkTrack = { type?: string; encryption?: string };
+type LkTrack = { type?: string; encryption?: string; muted?: boolean };
 /** The audio tracks the SFU forwards, with how each is encrypted ('NONE' when not). */
 async function lkAudioTracks(api = LIVEKIT_API): Promise<string[]> {
   const out: string[] = [];
   for (const p of await lkParticipants(api)) out.push(...p.audio);
   return out;
 }
-/** Everyone connected to the SFU, with how each of their audio and video tracks is encrypted. */
-async function lkParticipants(api = LIVEKIT_API): Promise<{ room: string; identity: string; audio: string[]; video: string[] }[]> {
-  const out: { room: string; identity: string; audio: string[]; video: string[] }[] = [];
+/** Everyone connected to the SFU, with how each of their audio and video tracks is encrypted, and whether each audio track is muted. */
+async function lkParticipants(api = LIVEKIT_API): Promise<{ room: string; identity: string; audio: string[]; video: string[]; audioMuted: boolean[] }[]> {
+  const out: { room: string; identity: string; audio: string[]; video: string[]; audioMuted: boolean[] }[] = [];
   const { rooms = [] } = await lk('ListRooms', { roomList: true }, {}, api) as { rooms?: { name: string }[] };
   for (const { name } of rooms) {
     const { participants = [] } = await lk('ListParticipants', { roomAdmin: true, room: name }, { room: name }, api) as { participants?: { identity: string; tracks?: LkTrack[] }[] };
     for (const p of participants) {
       const of = (type: string) => (p.tracks ?? []).filter(t => t.type === type).map(t => t.encryption ?? 'NONE');
-      out.push({ room: name, identity: p.identity, audio: of('AUDIO'), video: of('VIDEO') });
+      const mutedOf = (type: string) => (p.tracks ?? []).filter(t => t.type === type).map(t => t.muted === true);
+      out.push({ room: name, identity: p.identity, audio: of('AUDIO'), video: of('VIDEO'), audioMuted: mutedOf('AUDIO') });
     }
   }
   return out;
@@ -1404,6 +1405,18 @@ test('call: joining with the join preferences starts muted and with the camera o
     await expect(b.page).toHaveURL(/\/plugin\/matrix\/call$/, { timeout: 30_000 });
     await expect(a.page.getByText('通話に1人が参加しています')).toBeVisible({ timeout: 30_000 });
     await a.page.getByRole('button', { name: '通話に参加する' }).click();
+    // SFU の側でも、alice のマイクが最初から切れていることを確かめる。トラックは
+    // 参加の印より先に SFU へ出るので、タイルが出てから見るのでは、出してから切る
+    // 間が見えない。参加を押した直後から SFU の参加者一覧を繰り返し見て、alice が
+    // 見えた時点の記録を全部集める (見る間隔ごとにしか分からないので、主張は
+    // 「見た範囲では最初から切れていた」まで)
+    const aliceMutedSeen: boolean[] = [];
+    await expect.poll(async () => {
+      const alice = (await lkParticipants().catch(() => []))
+        .find(p => p.identity.startsWith('@alice:matrix.test:'));
+      if (alice) aliceMutedSeen.push(...alice.audioMuted);
+      return alice !== undefined;
+    }, { timeout: 30_000, intervals: [100] }).toBe(true);
     await expect(a.page).toHaveURL(/\/plugin\/matrix\/call$/, { timeout: 30_000 });
 
     const screen = (t: MatrixTab) => t.page.getByTestId('matrix-call-screen');
@@ -1421,6 +1434,10 @@ test('call: joining with the join preferences starts muted and with the camera o
       const levels = await remoteLevels(b.page);
       return levels.length === 1 && levels[0] < 0.005;
     }, { timeout: 30_000, intervals: [500] }).toBe(true);
+    // SFU で見た alice のマイクは、最初に見えた時点から切れた状態だった
+    // (出してから切った形跡がない)
+    expect(aliceMutedSeen.length).toBeGreaterThan(0);
+    expect(aliceMutedSeen.every(m => m)).toBe(true);
 
     // 退出すると、相手の一覧から消える
     await screen(a).getByRole('button', { name: '退出する' }).click();
