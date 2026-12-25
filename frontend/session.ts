@@ -197,3 +197,45 @@ export function saveRingtone(on: boolean, kv: KV | null = storage('local')): voi
 		// 保存できないブラウザでは、このタブの間だけ効く
 	}
 }
+
+// 通話に入るとき、マイクを入れた状態で入るか。既定は入れる。端末ごとに覚える
+const JOIN_MIC_ON_KEY = 'elythia-plugin-matrix:join-mic-on';
+
+/** Whether to join calls with the microphone on, as set on this device. On unless turned off. */
+export function loadJoinMicOn(kv: KV | null = storage('local')): boolean {
+	try {
+		return kv?.getItem(JOIN_MIC_ON_KEY) !== 'off';
+	} catch {
+		return true;
+	}
+}
+
+/** Remembers whether to join calls with the microphone on. */
+export function saveJoinMicOn(on: boolean, kv: KV | null = storage('local')): void {
+	try {
+		kv?.setItem(JOIN_MIC_ON_KEY, on ? 'on' : 'off');
+	} catch {
+		// 保存できないブラウザでは、このタブの間だけ効く
+	}
+}
+
+// 通話に入るとき、カメラを入れた状態で入るか。既定は入れない。端末ごとに覚える
+const JOIN_CAMERA_ON_KEY = 'elythia-plugin-matrix:join-camera-on';
+
+/** Whether to join calls with the camera already on, as set on this device. Off unless turned on. */
+export function loadJoinCameraOn(kv: KV | null = storage('local')): boolean {
+	try {
+		return kv?.getItem(JOIN_CAMERA_ON_KEY) === 'on';
+	} catch {
+		return false;
+	}
+}
+
+/** Remembers whether to join calls with the camera already on. */
+export function saveJoinCameraOn(on: boolean, kv: KV | null = storage('local')): void {
+	try {
+		kv?.setItem(JOIN_CAMERA_ON_KEY, on ? 'on' : 'off');
+	} catch {
+		// 保存できないブラウザでは、このタブの間だけ効く
+	}
+}

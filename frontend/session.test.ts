@@ -7,7 +7,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { clearSession, loadNoiseSuppression, loadRingtone, loadSession, parseSession, saveNoiseSuppression, saveRingtone, saveSession, savePending, savePendingSso, SSO_PENDING_TTL_MS, takePending, takePendingSso } from './session.ts';
+import { clearSession, loadJoinCameraOn, loadJoinMicOn, loadNoiseSuppression, loadRingtone, loadSession, parseSession, saveJoinCameraOn, saveJoinMicOn, saveNoiseSuppression, saveRingtone, saveSession, savePending, savePendingSso, SSO_PENDING_TTL_MS, takePending, takePendingSso } from './session.ts';
 
 function memory(): Storage {
 	const m = new Map<string, string>();
@@ -116,4 +116,33 @@ test('the ringtone is on unless this device turned it off, apart from noise supp
 	const broken = { getItem: () => { throw new Error('denied'); }, setItem: () => { throw new Error('denied'); }, removeItem: () => {} };
 	assert.equal(loadRingtone(broken), true);
 	assert.doesNotThrow(() => saveRingtone(false, broken));
+});
+
+test('joining with the microphone on is on unless this device turned it off, apart from the other switches', () => {
+	const kv = memory();
+	assert.equal(loadJoinMicOn(kv), true, 'on by default');
+	saveJoinMicOn(false, kv);
+	assert.equal(loadJoinMicOn(kv), false);
+	assert.equal(loadJoinCameraOn(kv), false, 'the camera preference is kept apart');
+	assert.equal(loadNoiseSuppression(kv), true, 'noise suppression is kept apart');
+	saveJoinMicOn(true, kv);
+	assert.equal(loadJoinMicOn(kv), true);
+	assert.equal(loadJoinMicOn(null), true, 'no storage');
+	const broken = { getItem: () => { throw new Error('denied'); }, setItem: () => { throw new Error('denied'); }, removeItem: () => {} };
+	assert.equal(loadJoinMicOn(broken), true);
+	assert.doesNotThrow(() => saveJoinMicOn(false, broken));
+});
+
+test('joining with the camera on is off unless this device turned it on', () => {
+	const kv = memory();
+	assert.equal(loadJoinCameraOn(kv), false, 'off by default');
+	saveJoinCameraOn(true, kv);
+	assert.equal(loadJoinCameraOn(kv), true);
+	assert.equal(loadJoinMicOn(kv), true, 'the microphone preference is kept apart');
+	saveJoinCameraOn(false, kv);
+	assert.equal(loadJoinCameraOn(kv), false);
+	assert.equal(loadJoinCameraOn(null), false, 'no storage');
+	const broken = { getItem: () => { throw new Error('denied'); }, setItem: () => { throw new Error('denied'); }, removeItem: () => {} };
+	assert.equal(loadJoinCameraOn(broken), false);
+	assert.doesNotThrow(() => saveJoinCameraOn(true, broken));
 });

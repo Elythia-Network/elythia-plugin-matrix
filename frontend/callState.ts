@@ -13,7 +13,7 @@ import type { MatrixClient, Room } from 'matrix-js-sdk';
 import type { ActiveCall, NoiseMode } from './call.js';
 import type { CallParticipant } from './participants.js';
 import { fellBack, loadDevice, saveDevice } from './devices.js';
-import { loadNoiseSuppression, loadRingtone, saveNoiseSuppression, saveRingtone } from './session.js';
+import { loadJoinCameraOn, loadJoinMicOn, loadNoiseSuppression, loadRingtone, saveJoinCameraOn, saveJoinMicOn, saveNoiseSuppression, saveRingtone } from './session.js';
 import type { CallTransport } from './rtc.js';
 
 export const callState = reactive({
@@ -72,9 +72,14 @@ export const callState = reactive({
 	cameraDeviceSwitching: false,
 	/** Whether to ring when a call notification arrives (kept per device, #4507). */
 	ringtone: loadRingtone(),
+	/** Whether to join calls with the microphone on (kept per device). */
+	joinMicOn: loadJoinMicOn(),
+	/** Whether to join calls with the camera already on (kept per device). */
+	joinCameraOn: loadJoinCameraOn(),
 });
 
-// 参加の途中で抜けるよう頼まれた (ログアウトなど)。参加が済んだら、すぐに抜ける
+// 参加の途中で抜けるよう頼まれた (ログアウトなど)。参加が済んだら、すぐに抜ける。
+// joinCall にも取り消しの知らせとして渡し、取り消された参加ではメディアを出さないようにする
 let cancelJoin = false;
 // 参加の途中の処理。参加の途中で抜けるときは、抜け終わるまで待つ
 let joining: Promise<void> | null = null;
@@ -195,12 +200,17 @@ async function join(client: MatrixClient, room: Room, transport: CallTransport, 
 				callState.cameraOpened = id ?? null;
 				callState.cameraFellBack = fellBack(callState.cameraDevice, id);
 			},
+			onVideoError: msg => {
+				// 入るときにカメラを入れられなかった。通話は続いているので、途中で入れる
+				// ときと同じく理由だけを出す (やり直して成功したら消える)
+				showVideoError(msg);
+			},
 			onDisconnected: reason => {
 				void leaveCall().then(() => {
 					callState.error = reason;
 				});
 			},
-		}, { noiseSuppression: callState.noiseSuppression, micDevice: callState.micDevice, speakerDevice: callState.speakerDevice, noRing, cameraDevice: callState.cameraDevice });
+		}, { noiseSuppression: callState.noiseSuppression, micDevice: callState.micDevice, speakerDevice: callState.speakerDevice, noRing, cameraDevice: callState.cameraDevice, joinMicOn: callState.joinMicOn, joinCameraOn: callState.joinCameraOn, cancelled: () => cancelJoin });
 		if (cancelJoin) {
 			callState.noiseMode = null;
 			callState.participants = [];
@@ -399,4 +409,22 @@ export async function setCameraDevice(id: string | null): Promise<void> {
 export function setRingtone(on: boolean): void {
 	callState.ringtone = on;
 	saveRingtone(on);
+}
+
+/**
+ * Whether to join calls with the microphone on, from the next call on.
+ * **今の通話には触らない** (途中で切り替えるのは setMicrophoneMuted)。
+ */
+export function setJoinMicOn(on: boolean): void {
+	callState.joinMicOn = on;
+	saveJoinMicOn(on);
+}
+
+/**
+ * Whether to join calls with the camera already on, from the next call on.
+ * **今の通話には触らない** (途中で切り替えるのは setCameraEnabled)。
+ */
+export function setJoinCameraOn(on: boolean): void {
+	callState.joinCameraOn = on;
+	saveJoinCameraOn(on);
 }
