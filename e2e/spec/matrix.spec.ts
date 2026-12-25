@@ -1404,18 +1404,26 @@ test('call: joining with the join preferences starts muted and with the camera o
     await b.page.getByRole('button', { name: '通話を始める' }).click({ timeout: 30_000 });
     await expect(b.page).toHaveURL(/\/plugin\/matrix\/call$/, { timeout: 30_000 });
     await expect(a.page.getByText('通話に1人が参加しています')).toBeVisible({ timeout: 30_000 });
-    await a.page.getByRole('button', { name: '通話に参加する' }).click();
     // SFU の側でも、alice のマイクが最初から切れていることを確かめる。トラックは
     // 参加の印より先に SFU へ出るので、タイルが出てから見るのでは、出してから切る
     // 間が見えない。参加を押した直後から SFU の参加者一覧を繰り返し見て、alice が
     // 見えた時点の記録を全部集める (見る間隔ごとにしか分からないので、主張は
-    // 「見た範囲では最初から切れていた」まで)
+    // 「見た範囲では最初から切れていた」まで)。
+    // この経路では SFU 上の identity はハッシュ化されていて名前では見分けられない
+    // ので、alice が入る前の参加者を控えておき、後から増えた参加者を alice とみなす
+    let beforeJoin = new Set<string>();
+    await expect.poll(async () => {
+      const now = await lkParticipants().catch(() => []);
+      beforeJoin = new Set(now.map(p => p.identity));
+      return now.length > 0;
+    }, { timeout: 30_000, intervals: [100] }).toBe(true);
+    await a.page.getByRole('button', { name: '通話に参加する' }).click();
     const aliceMutedSeen: boolean[] = [];
     await expect.poll(async () => {
-      const alice = (await lkParticipants().catch(() => []))
-        .find(p => p.identity.startsWith('@alice:matrix.test:'));
-      if (alice) aliceMutedSeen.push(...alice.audioMuted);
-      return alice !== undefined;
+      const fresh = (await lkParticipants().catch(() => []))
+        .filter(p => !beforeJoin.has(p.identity));
+      for (const p of fresh) aliceMutedSeen.push(...p.audioMuted);
+      return fresh.some(p => p.audioMuted.length > 0);
     }, { timeout: 30_000, intervals: [100] }).toBe(true);
     await expect(a.page).toHaveURL(/\/plugin\/matrix\/call$/, { timeout: 30_000 });
 
