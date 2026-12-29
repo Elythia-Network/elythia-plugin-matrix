@@ -1469,6 +1469,117 @@ test('call: joining with the join preferences starts muted and with the camera o
   }
 });
 
+test('call: while the camera permission is pending, nothing is published and the membership is not sent', async ({ browser }) => {
+  const ROOM_NAME = `joinprefs-wait-${Date.now().toString(36)}`;
+  const adm = await fetch(`${ELYTHIA_API}/api/admin/accounts/create`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'root', password: PW }) });
+  expect([200, 400, 403]).toContain(adm.status);
+  const aliceApi = await mxLogin('alice');
+  const bobApi = await mxLogin('bob');
+  const room = await mx('/_matrix/client/v3/createRoom', { token: aliceApi, body: {
+    name: ROOM_NAME, preset: 'private_chat', invite: ['@bob:matrix.test'],
+    power_level_content_override: { events: { 'org.matrix.msc3401.call.member': 0 } },
+  } });
+  expect(room.status).toBe(200);
+  const roomId = room.json.room_id as string;
+  expect((await mx(`/_matrix/client/v3/join/${encodeURIComponent(roomId)}`, { token: bobApi, body: {} })).status).toBe(200);
+
+  const a = await openMatrixTab(browser);
+  const b = await openMatrixTab(browser);
+  try {
+    await loginMatrix(a.page, 'alice');
+    await loginMatrix(b.page, 'bob');
+    for (const t of [a, b]) {
+      await t.page.getByRole('button', { name: new RegExp(ROOM_NAME) }).click({ timeout: 30_000 });
+    }
+
+    // alice はマイクはオンのまま (既定)、カメラをオンにして入る
+    await a.page.getByTestId('matrix-devices-toggle').click();
+    await expect(a.page.getByTestId('matrix-call-join-mic').getByTestId('switch-toggle')).toHaveAttribute('data-checked', 'true');
+    const joinCamera = a.page.getByTestId('matrix-call-join-camera');
+    await joinCamera.getByText('参加するときはカメラをオンにする').click();
+    await expect(joinCamera.getByTestId('switch-toggle')).toHaveAttribute('data-checked', 'true');
+
+    // カメラの許可に答えないでいる状態を作る。映像の getUserMedia だけを保留し、
+    // __releaseCamera で初めて本物を返して答えたことにする (マイクを拒否する
+    // ケースと同じ、画面の中での差し替え)
+    await a.page.evaluate(() => {
+      const md = navigator.mediaDevices;
+      const original = md.getUserMedia.bind(md);
+      const held: { constraints: MediaStreamConstraints; resolve: (s: MediaStream) => void; reject: (e: unknown) => void }[] = [];
+      const w = window as unknown as Record<string, unknown>;
+      w.__heldCamera = held;
+      w.__holdCamera = true;
+      md.getUserMedia = (constraints?: MediaStreamConstraints) => {
+        if (w.__holdCamera === true && constraints?.video) {
+          return new Promise<MediaStream>((resolve, reject) => { held.push({ constraints, resolve, reject }); });
+        }
+        return original(constraints);
+      };
+      w.__releaseCamera = async () => {
+        w.__holdCamera = false;
+        for (const h of held.splice(0)) {
+          try { h.resolve(await original(h.constraints)); } catch (e) { h.reject(e); }
+        }
+      };
+    });
+
+    // bob が先に入る
+    await b.page.getByRole('button', { name: '通話を始める' }).click({ timeout: 30_000 });
+    await expect(b.page).toHaveURL(/\/plugin\/matrix\/call$/, { timeout: 30_000 });
+    await expect(a.page.getByText('通話に1人が参加しています')).toBeVisible({ timeout: 30_000 });
+    let beforeJoin = new Set<string>();
+    await expect.poll(async () => {
+      const now = await lkParticipants().catch(() => []);
+      beforeJoin = new Set(now.map(p => p.identity));
+      return now.length > 0;
+    }, { timeout: 30_000, intervals: [100] }).toBe(true);
+
+    // alice が参加を押す。カメラの許可が保留になり、参加は途中で止まる
+    await a.page.getByRole('button', { name: '通話に参加する' }).click();
+    await expect.poll(async () => a.page.evaluate(() => ((window as unknown as Record<string, unknown>).__heldCamera as unknown[]).length), { timeout: 30_000, intervals: [100] }).toBe(1);
+
+    // 保留の間、SFU に増えた参加者 (alice の接続) には音声も映像も出ていない。
+    // 先にマイクを出す作りだと、ここで音声トラックが見える。数秒間繰り返し見る
+    const seenDuringWait: { audio: string[]; video: string[] }[] = [];
+    const waitUntil = Date.now() + 3000;
+    while (Date.now() < waitUntil) {
+      const now = await lkParticipants().catch(() => []);
+      for (const p of now) if (!beforeJoin.has(p.identity)) seenDuringWait.push({ audio: p.audio, video: p.video });
+      await new Promise(r => setTimeout(r, 200));
+    }
+    expect(seenDuringWait.length).toBeGreaterThan(0);
+    for (const s of seenDuringWait) {
+      expect(s.audio).toEqual([]);
+      expect(s.video).toEqual([]);
+    }
+    // 参加の印もまだ出ていない (bob の一覧に alice はいない)
+    const screen = (t: MatrixTab) => t.page.getByTestId('matrix-call-screen');
+    const tile = (t: MatrixTab, user: string) => screen(t).locator(`[data-testid="matrix-call-participant"][data-user-id="@${user}:matrix.test"]`);
+    await expect(tile(b, 'alice')).toHaveCount(0);
+    const state = await mx(`/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/state`, { token: aliceApi });
+    expect((state.json as { type: string; state_key: string; content: Record<string, unknown> }[])
+      .filter(ev => ev.type === 'org.matrix.msc3401.call.member' && ev.state_key.startsWith('@alice:') && Object.keys(ev.content).length > 0)).toEqual([]);
+
+    // 許可に答えると、参加が最後まで進む。bob からは、カメラつき・マイクは
+    // 切れていない状態で見え、声も届く
+    await a.page.evaluate(() => ((window as unknown as Record<string, () => Promise<void>>).__releaseCamera)());
+    await expect(a.page).toHaveURL(/\/plugin\/matrix\/call$/, { timeout: 30_000 });
+    await expect(tile(b, 'alice')).toHaveAttribute('data-connected', 'true', { timeout: 30_000 });
+    await expect(tile(b, 'alice')).toHaveAttribute('data-camera', 'true');
+    await expect(tile(b, 'alice')).toHaveAttribute('data-muted', 'false');
+    await expectHearing(b.page, 1);
+
+    await screen(a).getByRole('button', { name: '退出する' }).click();
+    await expect(a.page.getByTestId('matrix-call-idle')).toBeVisible({ timeout: 30_000 });
+    await screen(b).getByRole('button', { name: '退出する' }).click();
+    await expect(b.page.getByTestId('matrix-call-idle')).toBeVisible({ timeout: 30_000 });
+
+    for (const t of [a, b]) expect(t.problems, 'no CSP violations or uncaught errors').toEqual([]);
+  } finally {
+    for (const t of [a, b]) await t.ctx.close();
+  }
+});
+
 test('call: answering a direct message call with the join preferences starts muted and with the camera on', async ({ browser }) => {
   const DM = `joinprefs-ring-${Date.now().toString(36)}`;
   const adm = await fetch(`${ELYTHIA_API}/api/admin/accounts/create`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'root', password: PW }) });
