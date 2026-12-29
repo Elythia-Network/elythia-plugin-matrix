@@ -17,7 +17,7 @@
 //
 // カメラと画面の共有も、同じ接続で送る (#4492)。DM で通話を始めるときは、相手を呼び出す。
 
-import { BaseKeyProvider, ConnectionState, Room as LiveKitRoom, RoomEvent as LiveKitEvent, Track, TrackEvent, VideoPresets, createLocalAudioTrack, createLocalScreenTracks, createLocalVideoTrack, isE2EESupported } from 'livekit-client';
+import { BaseKeyProvider, ConnectionState, Room as LiveKitRoom, RoomEvent as LiveKitEvent, Track, TrackEvent, VideoPresets, createLocalScreenTracks, createLocalVideoTrack, isAudioTrack, isE2EESupported, isLocalTrack } from 'livekit-client';
 import type { AudioCaptureOptions, LocalAudioTrack, LocalTrack, LocalVideoTrack, Participant, RemoteTrack } from 'livekit-client';
 import E2EEWorker from 'livekit-client/e2ee-worker?worker';
 import { MatrixRTCSessionEvent, MembershipManagerEvent, Status } from 'matrix-js-sdk/lib/matrixrtc/index.js';
@@ -692,15 +692,11 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 	const assertConnected = (): void => {
 		if (lk.state !== ConnectionState.Connected) throw new Error('通話のサーバーにつなぎ直しています。少し待ってからやり直してください');
 	};
-	const publishVideo = async (create: () => Promise<LocalTrack[]>): Promise<void> => {
-		// 開く前に、抜ける・取り消されていないか見る。取り消されていたら、カメラの
-		// 許可も聞かないし、画面の選択も出さない
-		if (leaving || joinAborted()) throw new LeftCallError();
-		const tracks = await create();
+	// 開いたトラックを出す。開いている間 (許可や画面の選択を待つ間) に抜ける・
+	// 取り消されたら出さず、作ったトラックは止める (出したことにはならない)
+	const publishOpened = async (tracks: LocalTrack[]): Promise<void> => {
 		for (const t of tracks) pendingVideo.add(t);
 		try {
-			// 開いている間 (許可や画面の選択を待つ間) に抜ける・取り消されたら、出さない。
-			// 作ったトラックは catch で止める (出したことにはならない)
 			if (leaving || joinAborted()) throw new LeftCallError();
 			// つなぎ直しが始まったか、同じ種類を出していないか
 			assertConnected();
@@ -713,6 +709,12 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 		} finally {
 			for (const t of tracks) pendingVideo.delete(t);
 		}
+	};
+	const publishVideo = async (create: () => Promise<LocalTrack[]>): Promise<void> => {
+		// 開く前に、抜ける・取り消されていないか見る。取り消されていたら、カメラの
+		// 許可も聞かないし、画面の選択も出さない
+		if (leaving || joinAborted()) throw new LeftCallError();
+		await publishOpened(await create());
 	};
 	// 選んだカメラ (#4507)。開くとき・開き直すときに頼む
 	let cameraDevice = options.cameraDevice ?? null;
@@ -876,14 +878,46 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 		let firstDevice = openableDevice(micDevice, present.options, present.labeled);
 		// 名前が読めない (許可が「毎回確認」など) と、一覧からは無くなったか分からない。開けるか先に試す
 		if (firstDevice != null && !present.labeled) firstDevice = await probeDevice(firstDevice);
+		// 入るときのカメラは、**マイクより先に開く**。カメラの許可を待つ間、マイクが
+		// 先に出ていると、参加の印がまだ無いのに声だけが先にいる人へ届く (受ける側は、
+		// 一覧にいない人の音声も鳴らす)。待つ間にログアウトしても、取り消しを確かめる
+		// のは許可に答えた後なので、その間マイクが出たままになる。先に開いておけば、
+		// 待つ間は何も出ていない。出すのはマイクの後 (下)。**開けなくても参加は
+		// 続ける。** 理由は、通話の途中で入れるときと同じ理由を伝える
+		let joinCamera: LocalTrack[] | null = null;
+		if (options.joinCameraOn === true) {
+			try {
+				// 開く前に、抜ける・取り消されていないか見る (publishVideo と同じ)
+				if (leaving || joinAborted()) throw new LeftCallError();
+				joinCamera = await openCamera();
+				// 開いている間に取り消されていたら、出さずに止める
+				if (leaving || joinAborted()) throw new LeftCallError();
+				// まだ出していないカメラは pendingVideo に入れておく。参加が途中で
+				// 終わったら、releaseMedia が止める
+				for (const t of joinCamera) pendingVideo.add(t);
+			} catch (err) {
+				if (joinCamera != null) for (const t of joinCamera) t.stop();
+				joinCamera = null;
+				if (!(err instanceof LeftCallError)) callbacks.onVideoError?.(`カメラを使えませんでした: ${err instanceof Error ? err.message : String(err)}`);
+			}
+		}
 		// **マイクは、トラックを作ってから出す。切って入るときは、出す前に切る。**
 		// 出してから切ると、ノイズ除去の適用 (RNNoise の読み込み) を待つ間、切っていない
 		// トラックが SFU に出る。先にいる人の接続は既定でトラックを自動で購読するので、
 		// その間の声が届いてしまう。切った状態で出すと、SFU へも最初から切ったものとして
 		// 伝わる。切ったまま開き直しても (ノイズ除去の付け直しやマイクの切り替え)、
-		// LiveKit は新しい下のトラックを切ったままにするので、この順序は崩れない
+		// LiveKit は新しい下のトラックを切ったままにするので、この順序は崩れない。
+		// **作り方は createTracks を使う。** 単体の createLocalAudioTrack では、マイクが
+		// 開いた知らせ (AudioStreamAcquired) が出ない。LiveKit はその知らせを受けて
+		// startAudio() を呼ぶので、出ないと Safari では先にいる人の声が鳴らないことが
+		// ある (setMicrophoneEnabled は中で createTracks を使うので鳴っていた)
 		if (joinAborted()) throw new LeftCallError();
-		const mic = await createLocalAudioTrack(micOptions(wantRnnoise, firstDevice));
+		const created = await lk.localParticipant.createTracks({ audio: micOptions(wantRnnoise, firstDevice) });
+		const mic = created.find((t): t is LocalAudioTrack => isAudioTrack(t) && isLocalTrack(t));
+		if (mic == null) {
+			for (const t of created) t.stop();
+			throw new Error('マイクを開けませんでした');
+		}
 		try {
 			if (options.joinMicOn === false) await mic.mute();
 			if (joinAborted()) throw new LeftCallError();
@@ -901,13 +935,12 @@ export async function joinCall(client: MatrixClient, room: Room, transport: Call
 		const first = applyNoiseSuppression(wantRnnoise, false);
 		noiseChange = first.catch(() => {});
 		setNoiseMode(await first);
-		// 入るときのカメラは、参加の印 (この後の session.join) を出す前に効かせる。ほかの
-		// 人には最初からカメラつきで見える。**効かせられなくても参加は続ける。** 理由は、
-		// 通話の途中で入れるときと同じ理由を伝える。マイクを切って入る設定は、トラックを
+		// 開いておいたカメラを出す。参加の印 (この後の session.join) を出す前なので、
+		// ほかの人には最初からカメラつきで見える。マイクを切って入る設定は、トラックを
 		// 出す前に効かせてある (上のマイクを開く所)
-		if (options.joinCameraOn === true) {
+		if (joinCamera != null) {
 			try {
-				await enableCamera();
+				await publishOpened(joinCamera);
 			} catch (err) {
 				if (!(err instanceof LeftCallError)) callbacks.onVideoError?.(`カメラを使えませんでした: ${err instanceof Error ? err.message : String(err)}`);
 			} finally {
